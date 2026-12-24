@@ -1,0 +1,274 @@
+@import "tailwindcss";
+
+:root {
+  --surface-smoked: rgba(7, 10, 15, 0.84);
+  --surface-smoked-deep: rgba(5, 8, 12, 0.92);
+  --border-hairline: rgba(255, 255, 255, 0.16);
+  --border-strong: rgba(255, 255, 255, 0.3);
+  --text-primary: #f8fafc;
+  --text-secondary: #94a3b8;
+  --accent-nitro: #00e5ff;
+  --accent-redline: #ff2a44;
+  --accent-amber: #f59e0b;
+  --font-display: 'Chakra Petch', sans-serif;
+  --font-label: 'Rajdhani', sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+}
+
+html,
+body,
+#root {
+  width: 100dvw;
+  height: 100dvh;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: #060911;
+  color: var(--text-primary);
+  font-family: var(--font-label);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-label {
+  font-family: var(--font-label);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Chamfered 45-degree corner geometries */
+.chamfer-sm {
+  clip-path: polygon(
+    8px 0,
+    100% 0,
+    100% calc(100% - 8px),
+    calc(100% - 8px) 100%,
+    0 100%,
+    0 8px
+  );
+}
+
+.chamfer-md {
+  clip-path: polygon(
+    14px 0,
+    100% 0,
+    100% calc(100% - 14px),
+    calc(100% - 14px) 100%,
+    0 100%,
+    0 14px
+  );
+}
+
+.chamfer-lg {
+  clip-path: polygon(
+    20px 0,
+    100% 0,
+    100% calc(100% - 20px),
+    calc(100% - 20px) 100%,
+    0 100%,
+    0 20px
+  );
+}
+
+.chamfer-cta {
+  clip-path: polygon(
+    18px 0,
+    100% 0,
+    100% calc(100% - 18px),
+    calc(100% - 18px) 100%,
+    0 100%,
+    0 18px
+  );
+}
+
+/* Solid smoked alpha surfaces — zero backdrop-filter/blur for zero GPU compositor readback lag */
+.hud-surface {
+  background: var(--surface-smoked);
+  border: 1px solid var(--border-hairline);
+}
+
+.hud-surface-deep {
+  background: var(--surface-smoked-deep);
+  border: 1px solid var(--border-hairline);
+}
+
+/* Motorsport label style */
+.hud-label {
+  font-family: var(--font-label);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  color: var(--text-secondary);
+}
+
+.hud-readout {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-style: italic;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+/* Custom ultra-thin motorsport range slider */
+input[type='range'].apex-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 22px;
+  background: transparent;
+  cursor: pointer;
+  margin: 0;
+  touch-action: none;
+}
+
+input[type='range'].apex-slider:focus-visible {
+  outline: 1px solid var(--accent-nitro);
+  outline-offset: 2px;
+}
+
+input[type='range'].apex-slider::-webkit-slider-runnable-track {
+  height: 2px;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+input[type='range'].apex-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 18px;
+  margin-top: -8px;
+  background: #f8fafc;
+  border: 1px solid rgba(7, 10, 15, 0.92);
+  clip-path: polygon(3px 0, 100% 0, 100% calc(100% - 3px), calc(100% - 3px) 100%, 0 100%, 0 3px);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), background-color 140ms;
+}
+
+input[type='range'].apex-slider:active::-webkit-slider-thumb {
+  background: var(--accent-nitro);
+  transform: scale(1.12);
+}
+
+input[type='range'].apex-slider::-moz-range-track {
+  height: 2px;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+input[type='range'].apex-slider::-moz-range-thumb {
+  width: 12px;
+  height: 18px;
+  background: #f8fafc;
+  border: 1px solid rgba(7, 10, 15, 0.92);
+  border-radius: 0;
+  clip-path: polygon(3px 0, 100% 0, 100% calc(100% - 3px), calc(100% - 3px) 100%, 0 100%, 0 3px);
+}
+
+/* Hue spectrum bar helper */
+input[type='range'].apex-slider-hue::-webkit-slider-runnable-track {
+  height: 4px;
+  background: linear-gradient(
+    90deg,
+    hsl(0, 62%, 42%),
+    hsl(40, 62%, 42%),
+    hsl(85, 55%, 38%),
+    hsl(150, 50%, 34%),
+    hsl(195, 62%, 38%),
+    hsl(235, 58%, 40%),
+    hsl(275, 58%, 42%),
+    hsl(320, 58%, 40%),
+    hsl(360, 62%, 42%)
+  );
+}
+
+input[type='range'].apex-slider-hue::-moz-range-track {
+  height: 4px;
+  background: linear-gradient(
+    90deg,
+    hsl(0, 62%, 42%),
+    hsl(40, 62%, 42%),
+    hsl(85, 55%, 38%),
+    hsl(150, 50%, 34%),
+    hsl(195, 62%, 38%),
+    hsl(235, 58%, 40%),
+    hsl(275, 58%, 42%),
+    hsl(320, 58%, 40%),
+    hsl(360, 62%, 42%)
+  );
+}
+
+/* Peripheral dark-cyan radial speed lines above 210 KM/H */
+.speed-lines-overlay {
+  background: repeating-conic-gradient(
+    from 0deg at 50% 50%,
+    rgba(0, 229, 255, 0.22) 0deg,
+    rgba(0, 229, 255, 0) 1.4deg,
+    rgba(0, 229, 255, 0) 7.5deg
+  );
+  -webkit-mask-image: radial-gradient(circle at 50% 50%, transparent 46%, rgba(0, 0, 0, 0.85) 84%, #000 100%);
+  mask-image: radial-gradient(circle at 50% 50%, transparent 46%, rgba(0, 0, 0, 0.85) 84%, #000 100%);
+}
+
+/* Safe area padding utility */
+.safe-hud {
+  padding-top: max(12px, env(safe-area-inset-top));
+  padding-right: max(16px, env(safe-area-inset-right));
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+  padding-left: max(16px, env(safe-area-inset-left));
+}
+
+/* Subtle phone rotation icon animation for portrait lock overlay */
+@keyframes phoneRotateHint {
+  0%, 15% {
+    transform: rotate(0deg);
+  }
+  45%, 70% {
+    transform: rotate(-90deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+.animate-phone-rotate {
+  animation: phoneRotateHint 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+/* Alert telemetry stripe slide-in */
+@keyframes stripeDrop {
+  0% {
+    opacity: 0;
+    transform: translateY(-16px) scaleX(0.94);
+  }
+  12%, 84% {
+    opacity: 1;
+    transform: translateY(0) scaleX(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-12px) scaleX(0.96);
+  }
+}
+
+.animate-stripe {
+  animation: stripeDrop 2.5s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-phone-rotate,
+  .animate-stripe {
+    animation: none;
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Apex Horizon",
+  "description": "Open-world 3D supercar driving engine with a multi-zone highway loop, bespoke PBR paint customization, dynamic weather, traffic, speed traps, and interceptor pursuits.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
