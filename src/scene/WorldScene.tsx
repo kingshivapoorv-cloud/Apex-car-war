@@ -10,28 +10,24 @@ import {
   type RapierRigidBody,
 } from '@react-three/rapier';
 import {
-  CITY_SIZE,
-  findOpenSpawnPoint,
+  COAST_WATERLINE_X,
+  COAST_WATERLINE_Z,
   getDistrictAt,
   getSharedCityLayout,
   raycastCityBuildings,
   resolveCityCollision,
   type CityLayout,
 } from '../engine/cityLayout';
-import {
-  MAX_ACTIVE_ENEMIES,
-  buildMixedWavePlan,
-  getEnemyStatsForLevel,
-  getPlayerStatsForLevel,
-  getXpToNextLevel,
-  type MutationTierSpec,
-} from '../engine/combatSystem';
 import { evaluateTorqueCurve } from '../engine/physics';
-import { getSharedVelocityUniforms } from '../engine/paintSystem';
+import {
+  getProceduralAsphaltColorMap,
+  getProceduralAsphaltNormalMap,
+  getSharedVelocityUniforms,
+} from '../engine/paintSystem';
+import { MUTATION_TIERS } from '../engine/combatSystem';
 import { audioEngine } from '../engine/audioEngine';
 import {
   useGameStore,
-  type ActiveBossHud,
   type ProjectedEnemyHud,
   type RadarBlip,
   type WeatherMode,
@@ -43,6 +39,27 @@ import {
   loadMergedCarTemplateOnce,
   type MergedCarTemplate,
 } from './VehicleRig';
+import { DestructionFX, type DestructionApi } from './DestructionFX';
+import {
+  ENEMY_LASER_TELEGRAPH_S,
+  HITSTOP_SECONDS,
+  MAX_ACTIVE_PATROLS,
+  MISSILE_RELOAD_SECONDS,
+  MISSILE_SALVO_COUNT,
+  MISSILE_SOFTLOCK_DEG,
+  SHOCK_CHAIN_MAX_TARGETS,
+  SHOCK_CHAIN_RADIUS,
+  SHOCK_FIRE_INTERVAL,
+  SHOCK_STUN_SECONDS,
+  SLOWMO_SECONDS,
+  VULCAN_FIRE_INTERVAL,
+  VULCAN_SPREAD_DEG,
+  detectCarHitZone,
+  findShockChainTargets,
+  stepHitstopAndSlowmo,
+  stepThermalHeat,
+  type CarDetachZone,
+} from '../engine/destructionSystem';
 
 // Register Three.js WebGPU NodeMaterials for R3F JSX tags
 extend({
@@ -59,10 +76,15 @@ declare module '@react-three/fiber' {
   }
 }
 
+const ROAD_COLOR_URL =
+  'https://cdn.jsdelivr.net/gh/kingshivapoorv-cloud/apex-assets@main/road_color.jpg';
+const ROAD_NORMAL_URL =
+  'https://cdn.jsdelivr.net/gh/kingshivapoorv-cloud/apex-assets@main/road_normal.jpg';
+
 export interface CombatTouchInput {
-  throttle: number;
-  brake: number;
-  steer: number;
+  throttle: number; // 0..1 forward
+  brake: number; // 0..1 brake/reverse
+  steer: number; // -1..1 smooth analog
   handbrake: boolean;
   nitro: boolean;
   fire: boolean;
@@ -70,7 +92,6 @@ export interface CombatTouchInput {
   shieldTrigger: boolean;
 }
 
-// Live touch/pedal/weapon input read directly inside useFrame (zero React re-renders)
 export const liveTouchInput: CombatTouchInput = {
   throttle: 0,
   brake: 0,
@@ -81,6 +102,20 @@ export const liveTouchInput: CombatTouchInput = {
   railTrigger: false,
   shieldTrigger: false,
 };
+
+// Shared 360-degree Finger-Swipe Camera state mutated directly by canvas & drag-sensitive FIRE button
+export const liveCameraInput = {
+  yawOffset: 0, // continuous 360 deg radians
+  pitchDeg: 14, // clamped strictly between +6 deg and +44 deg
+  lastSwipeMs: 0,
+  isSwiping: false,
+};
+
+export function applyCameraSwipeDelta(dxPx: number, dyPx: number): void {
+  liveCameraInput.yawOffset -= dxPx * 0.0068;
+  liveCameraInput.pitchDeg = Math.max(6, Math.min(44, liveCameraInput.pitchDeg + dyPx * 0.16));
+  liveCameraInput.lastSwipeMs = performance.now();
+}
 
 interface AtmospherePreset {
   fogColor: string;
@@ -95,14 +130,14 @@ interface AtmospherePreset {
 
 const ATMOSPHERES: Record<WeatherMode, AtmospherePreset> = {
   midnight: {
-    fogColor: '#161b3a',
+    fogColor: '#191b3e',
     fogDensity: 0.00145,
-    hemiSky: '#6b94e0',
-    hemiGround: '#101626',
-    hemiIntensity: 0.55,
-    sunColor: '#a8cbff',
+    hemiSky: '#7ca2ea',
+    hemiGround: '#111829',
+    hemiIntensity: 0.58,
+    sunColor: '#b0d0ff',
     sunIntensity: 2.35,
-    envIntensity: 1.2,
+    envIntensity: 1.25,
   },
   sunset: {
     fogColor: '#5c3b4c',
@@ -112,45 +147,102 @@ const ATMOSPHERES: Record<WeatherMode, AtmospherePreset> = {
     hemiIntensity: 0.58,
     sunColor: '#ffbe82',
     sunIntensity: 2.6,
-    envIntensity: 1.25,
+    envIntensity: 1.28,
   },
   overcast: {
     fogColor: '#48566e',
-    fogDensity: 0.0016,
+    fogDensity: 0.00155,
     hemiSky: '#c7d2df',
     hemiGround: '#2b3038',
     hemiIntensity: 0.62,
     sunColor: '#dfe7f0',
     sunIntensity: 2.1,
-    envIntensity: 1.05,
+    envIntensity: 1.1,
   },
   rain: {
     fogColor: '#1c2a3f',
-    fogDensity: 0.0021,
+    fogDensity: 0.00205,
     hemiSky: '#7d92a8',
     hemiGround: '#131922',
-    hemiIntensity: 0.52,
+    hemiIntensity: 0.54,
     sunColor: '#b8cae0',
     sunIntensity: 2.0,
-    envIntensity: 1.25,
+    envIntensity: 1.28,
   },
 };
 
 const GEAR_MAX_SPEED_MS = [0, 22, 35, 49, 63, 77, 94.5];
-const AUTO_LOCK_COS = Math.cos((42 * Math.PI) / 180); // 42-degree forward cone
+const PATROL_COUNT = MAX_ACTIVE_PATROLS; // 5 active evil cloned Lamborghinis
+const CROSSHAIR_NDC_X = 0.0; // 50% X
+const CROSSHAIR_NDC_Y = 0.16; // 42% Y (upper-center motorsport reticle)
+const AIM_ASSIST_COS = Math.cos((5 * Math.PI) / 180); // subtle 5-degree magnetic cone
+const MISSILE_SOFTLOCK_COS = Math.cos((MISSILE_SOFTLOCK_DEG * Math.PI) / 180);
+const MISSILE_POOL = 12;
+const ENEMY_LASER_MAX_COUNT = 5;
 
-// Reusable scratch vectors (never alias _fwd/_up/_right with _vA/_vB!)
+// Reusable scratch vectors (never alias _fwd/_up/_right!)
 const _vA = new THREE.Vector3();
 const _vB = new THREE.Vector3();
 const _vC = new THREE.Vector3();
 const _vD = new THREE.Vector3();
+const _rayOrigin = new THREE.Vector3();
+const _rayDir = new THREE.Vector3();
+const _targetWorld = new THREE.Vector3();
+const _localTarget = new THREE.Vector3();
 const _proj = new THREE.Vector3();
 const _fwd = new THREE.Vector3();
 const _up = new THREE.Vector3();
 const _right = new THREE.Vector3();
 const _qA = new THREE.Quaternion();
+const _qInv = new THREE.Quaternion();
 const _mat4 = new THREE.Matrix4();
 const _scale = new THREE.Vector3();
+const _ndc = new THREE.Vector2(CROSSHAIR_NDC_X, CROSSHAIR_NDC_Y);
+const _raycaster = new THREE.Raycaster();
+
+function loadRoadTexturesOnce(isSoftwareGl: boolean): Promise<{
+  color: THREE.Texture;
+  normal: THREE.Texture;
+  fallback: boolean;
+}> {
+  return new Promise((resolve) => {
+    const loader = new THREE.TextureLoader();
+    loader.setCrossOrigin('anonymous');
+
+    let colorTex: THREE.Texture | null = null;
+    let normalTex: THREE.Texture | null = null;
+    let settled = false;
+    let done = 0;
+
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (!ok || !colorTex || !normalTex) {
+        resolve({
+          color: getProceduralAsphaltColorMap(),
+          normal: getProceduralAsphaltNormalMap(),
+          fallback: true,
+        });
+        return;
+      }
+      const maxAniso = isSoftwareGl ? 1 : 16;
+      colorTex.colorSpace = THREE.SRGBColorSpace;
+      colorTex.wrapS = THREE.RepeatWrapping;
+      colorTex.wrapT = THREE.RepeatWrapping;
+      colorTex.anisotropy = maxAniso;
+
+      normalTex.colorSpace = THREE.NoColorSpace;
+      normalTex.wrapS = THREE.RepeatWrapping;
+      normalTex.wrapT = THREE.RepeatWrapping;
+      normalTex.anisotropy = maxAniso;
+
+      resolve({ color: colorTex, normal: normalTex, fallback: false });
+    };
+
+    loader.load(ROAD_COLOR_URL, (t) => { colorTex = t; if (++done === 2) finish(true); }, undefined, () => finish(false));
+    loader.load(ROAD_NORMAL_URL, (t) => { normalTex = t; if (++done === 2) finish(true); }, undefined, () => finish(false));
+  });
+}
 
 // Studio PMREM Environment Reflections
 function StudioEnvironment({ envIntensity, ready }: { envIntensity: number; ready: boolean }) {
@@ -186,7 +278,7 @@ function StudioEnvironment({ envIntensity, ready }: { envIntensity: number; read
       scene.environment = envRT.texture;
       pmrem.dispose();
     } catch {
-      // safe fallback on restricted GL contexts
+      // safe fallback
     }
     return () => {
       disposables.forEach((d) => d.dispose());
@@ -201,71 +293,91 @@ function StudioEnvironment({ envIntensity, ready }: { envIntensity: number; read
   return null;
 }
 
-// Runtime enemy state slot (pooled MAX_ACTIVE_ENEMIES = 8)
-interface EnemySlot {
+// Street-lane patrol waypoints circling real avenues around Central Nexus Plaza
+const PATROL_ROUTES: Array<Array<[number, number]>> = [
+  [[0, -120], [120, -120], [120, 0], [0, 0]],
+  [[-120, 0], [-120, -120], [0, -120], [0, 0]],
+  [[120, 0], [120, 120], [0, 120], [0, 0]],
+  [[-120, 120], [0, 120], [0, 0], [-120, 0]],
+  [[0, -120], [-120, -120], [-120, 0], [120, 0]],
+];
+
+interface PatrolCar {
   id: number;
-  active: boolean;
-  level: number;
-  role: 'minion' | 'elite' | 'boss';
-  displayName: string;
-  tier: MutationTierSpec;
   x: number;
   y: number;
   z: number;
-  vx: number;
-  vz: number;
   yaw: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  roll: number;
+  pitch: number;
+  angRoll: number;
+  angPitch: number;
+  angYaw: number;
+  speed: number;
   hp: number;
   maxHp: number;
   shield: number;
   maxShield: number;
-  dmg: number;
-  topSpeed: number;
-  xpValue: number;
-  wheelSpin: number;
-  fireTimer: number;
-  telegraphTimer: number; // >0 = charging 0.75s red sightline before heavy laser beam
-  beamActiveTimer: number;
-  beamEndX: number;
-  beamEndZ: number;
-  flankSide: number;
+  level: number;
+  routeIdx: number;
+  wpIdx: number;
   respawnTimer: number;
-  shieldActiveRef: { current: boolean };
+  dyingTimer: number; // > 0 during barrel-roll burning wreck choreography
+  wheelSpin: number;
   spinRef: { current: number };
+  burstTiresRef: { current: { FL: boolean; FR: boolean; RL: boolean; RR: boolean } };
+  stunTimerRef: { current: number };
+  meltTargetRef: { current: { x: number; y: number; z: number; intensity: number; scorch: number } };
+  detachedZones: Set<CarDetachZone>;
+  fireTimer: number;
+  telegraphTimer: number;
+  telegraphActive: boolean;
+  telegraphLockedX: number;
+  telegraphLockedZ: number;
+  paintHex: string;
 }
 
-interface LaserBolt {
+interface VulcanTracer {
   active: boolean;
-  fromPlayer: boolean;
   x: number;
   y: number;
   z: number;
   vx: number;
+  vy: number;
   vz: number;
-  dmg: number;
   life: number;
-  color: string;
+  isEnemy: boolean;
 }
 
-interface QuantumCore {
+interface MissileProj {
   active: boolean;
   x: number;
   y: number;
   z: number;
-  xp: number;
-  heal: number;
-  life: number;
-}
-
-interface ExplosionFx {
-  active: boolean;
-  x: number;
-  y: number;
-  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  targetIdx: number;
+  targetX: number;
+  targetY: number;
+  targetZ: number;
   age: number;
-  maxAge: number;
-  radius: number;
+  life: number;
+}
+
+interface ActivePopup {
+  id: number;
+  wx: number;
+  wy: number;
+  wz: number;
+  value: number;
   color: string;
+  age: number;
+  dur: number;
+  isCrit: boolean;
 }
 
 interface SparkTrigger {
@@ -273,17 +385,16 @@ interface SparkTrigger {
   y: number;
   z: number;
   intensity: number;
-  color?: string;
 }
 
 function CollisionSparksPool({ queueRef }: { queueRef: { current: SparkTrigger[] } }) {
   const meshRef = useRef<THREE.InstancedMesh>(null);
-  const count = 80;
+  const count = 90;
   const cursor = useRef(0);
   const pool = useMemo(
     () =>
       Array.from({ length: count }, () => ({
-        x: 0, y: -120, z: 0, vx: 0, vy: 0, vz: 0, life: 0, maxLife: 0.35,
+        x: 0, y: -120, z: 0, vx: 0, vy: 0, vz: 0, life: 0, maxLife: 0.3,
       })),
     []
   );
@@ -295,17 +406,15 @@ function CollisionSparksPool({ queueRef }: { queueRef: { current: SparkTrigger[]
 
     while (queueRef.current.length > 0) {
       const burst = queueRef.current.pop()!;
-      const n = Math.min(20, Math.ceil(burst.intensity * 18));
+      const n = Math.min(18, Math.ceil(burst.intensity * 14));
       for (let i = 0; i < n; i++) {
         const p = pool[cursor.current];
         cursor.current = (cursor.current + 1) % count;
-        p.x = burst.x;
-        p.y = burst.y;
-        p.z = burst.z;
+        p.x = burst.x; p.y = burst.y; p.z = burst.z;
         p.vx = (Math.random() - 0.5) * 18 * (0.5 + burst.intensity);
-        p.vy = 2.5 + Math.random() * 10 * (0.5 + burst.intensity);
+        p.vy = 2.2 + Math.random() * 9 * (0.5 + burst.intensity);
         p.vz = (Math.random() - 0.5) * 18 * (0.5 + burst.intensity);
-        p.life = 0.25 + Math.random() * 0.32;
+        p.life = 0.22 + Math.random() * 0.28;
         p.maxLife = p.life;
       }
     }
@@ -315,12 +424,10 @@ function CollisionSparksPool({ queueRef }: { queueRef: { current: SparkTrigger[]
       if (p.life > 0) {
         p.life -= dt;
         p.vy -= 22 * dt;
-        p.x += p.vx * dt;
-        p.y += p.vy * dt;
-        p.z += p.vz * dt;
+        p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
         const frac = Math.max(0.01, p.life / p.maxLife);
         _vA.set(p.x, p.y, p.z);
-        _scale.set(0.08, 0.08, 0.45 * frac);
+        _scale.set(0.07, 0.07, 0.42 * frac);
         _vB.set(p.vx, p.vy, p.vz).normalize();
         _qA.setFromUnitVectors(THREE.Object3D.DEFAULT_UP, _vB);
         _mat4.compose(_vA, _qA, _scale);
@@ -395,32 +502,8 @@ function RainOverlay({
   );
 }
 
-// Helper to orient a thin cylinder/box beam between two world points
-function orientBeamMesh(
-  mesh: THREE.Mesh | null,
-  x1: number,
-  y1: number,
-  z1: number,
-  x2: number,
-  y2: number,
-  z2: number,
-  thickness: number
-) {
-  if (!mesh) return;
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const dz = z2 - z1;
-  const len = Math.max(0.05, Math.hypot(dx, dy, dz));
-  mesh.visible = true;
-  mesh.position.set((x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5);
-  _vB.set(dx / len, dy / len, dz / len);
-  _qA.setFromUnitVectors(THREE.Object3D.DEFAULT_UP, _vB);
-  mesh.quaternion.copy(_qA);
-  mesh.scale.set(thickness, len, thickness);
-}
-
-// Main Open-World Vehicular Combat Simulation
-function CombatSimulationRig({
+// Main Sprint 1 Simulation Rig (Hero Chase Cam, 360 Swipe, Manual Vulcan Turret, Street Patrols)
+function SprintOneRig({
   layout,
   carTemplate,
 }: {
@@ -432,17 +515,11 @@ function CombatSimulationRig({
 
   const playerBodyRef = useRef<RapierRigidBody>(null);
   const sunLightRef = useRef<THREE.DirectionalLight>(null);
-
-  // Enemy group refs (real car.glb VehicleRig clones, max 8 active!)
-  const enemyGroupRefs = useRef<Array<THREE.Group | null>>([]);
-  const enemyTelegraphRefs = useRef<Array<THREE.Mesh | null>>([]);
-  const enemyBeamRefs = useRef<Array<THREE.Mesh | null>>([]);
-
-  // Combat VFX Instanced/Mesh Refs
-  const boltsMeshRef = useRef<THREE.InstancedMesh>(null);
-  const coresMeshRef = useRef<THREE.InstancedMesh>(null);
-  const explosionsMeshRef = useRef<THREE.InstancedMesh>(null);
-  const railBeamMeshRef = useRef<THREE.Mesh>(null);
+  const patrolGroupRefs = useRef<Array<THREE.Group | null>>([]);
+  const tracersMeshRef = useRef<THREE.InstancedMesh>(null);
+  const missilesMeshRef = useRef<THREE.InstancedMesh>(null);
+  const enemyLaserRefs = useRef<Array<THREE.Mesh | null>>([]);
+  const fxApiRef = useRef<DestructionApi | null>(null);
 
   const weather = useGameStore((s) => s.weather);
   const paint = useGameStore((s) => s.paint);
@@ -453,77 +530,83 @@ function CombatSimulationRig({
   const modelAlign = useGameStore((s) => s.modelAlign);
   const photoMode = useGameStore((s) => s.photoMode);
   const resetSignal = useGameStore((s) => s.resetSignal);
-  const threatJumpSignal = useGameStore((s) => s.threatJumpSignal);
-  const playerLevel = useGameStore((s) => s.playerLevel);
-  const worldLevel = useGameStore((s) => s.worldLevel);
+  const camResetSignal = useGameStore((s) => s.camResetSignal);
 
-  // React mirror of enemy slot tier/role so VehicleRig updates visuals only on spawn/wave changes (zero per-frame setState!)
-  const [enemyRoster, setEnemyRoster] = useState<Array<{ id: number; tier: number; role: 'minion' | 'elite' | 'boss'; active: boolean }>>(() =>
-    Array.from({ length: MAX_ACTIVE_ENEMIES }, (_, i) => ({
-      id: i,
-      tier: 0,
-      role: 'minion',
-      active: false,
-    }))
+  // 5 Active Evil Cloned Lamborghinis patrolling intersections & engaging at 25–95 m
+  const patrolsRef = useRef<PatrolCar[]>(
+    Array.from({ length: PATROL_COUNT }, (_, i) => {
+      const route = PATROL_ROUTES[i % PATROL_ROUTES.length];
+      const start = route[0];
+      const tierColors = ['#450a0a', '#31102a', '#2c1810', '#1e1b38', '#3f0f1e'];
+      return {
+        id: i,
+        x: start[0] + (i - 2) * 14,
+        y: 0.04,
+        z: start[1] + (i < 2 ? -24 : 24),
+        yaw: 0,
+        vx: 0, vy: 0, vz: 0,
+        roll: 0, pitch: 0, angRoll: 0, angPitch: 0, angYaw: 0,
+        speed: 14 + (i % 3) * 2.5,
+        hp: 150,
+        maxHp: 150,
+        shield: 60,
+        maxShield: 60,
+        level: 1 + i * 2,
+        routeIdx: i % PATROL_ROUTES.length,
+        wpIdx: 1,
+        respawnTimer: 0,
+        dyingTimer: 0,
+        wheelSpin: 0,
+        spinRef: { current: 0 },
+        burstTiresRef: { current: { FL: false, FR: false, RL: false, RR: false } },
+        stunTimerRef: { current: 0 },
+        meltTargetRef: { current: { x: 0, y: -100, z: 0, intensity: 0, scorch: 0 } },
+        detachedZones: new Set<CarDetachZone>(),
+        fireTimer: 1.5 + i * 0.65,
+        telegraphTimer: 0,
+        telegraphActive: false,
+        telegraphLockedX: 0,
+        telegraphLockedZ: 0,
+        paintHex: tierColors[i % tierColors.length],
+      };
+    })
   );
 
-  const enemiesRef = useRef<EnemySlot[]>(
-    Array.from({ length: MAX_ACTIVE_ENEMIES }, (_, i) => ({
-      id: i,
-      active: false,
-      level: 1,
-      role: 'minion',
-      displayName: '',
-      tier: buildMixedWavePlan(1)[0].tier,
-      x: 0,
-      y: 0,
-      z: -60 - i * 10,
-      vx: 0,
-      vz: 0,
-      yaw: 0,
-      hp: 90,
-      maxHp: 90,
-      shield: 0,
-      maxShield: 0,
-      dmg: 8,
-      topSpeed: 46,
-      xpValue: 34,
-      wheelSpin: 0,
-      fireTimer: 1.5 + i * 0.4,
-      telegraphTimer: 0,
-      beamActiveTimer: 0,
-      beamEndX: 0,
-      beamEndZ: 0,
-      flankSide: i % 2 === 0 ? 1 : -1,
-      respawnTimer: 0,
-      shieldActiveRef: { current: false },
-      spinRef: { current: 0 },
-    }))
-  );
+  // Spawn initial cars right in view along avenues flanking Central Nexus Plaza
+  useEffect(() => {
+    const spots: Array<[number, number, number]> = [
+      [14, -22, 0.25],
+      [-18, -32, -0.3],
+      [34, -48, Math.PI * 0.5],
+      [-32, -18, -Math.PI * 0.5],
+      [2, -62, Math.PI],
+    ];
+    patrolsRef.current.forEach((p, i) => {
+      p.x = spots[i][0];
+      p.z = spots[i][1];
+      p.yaw = spots[i][2];
+    });
+  }, []);
 
-  const BOLT_POOL_SIZE = 48;
-  const boltsRef = useRef<LaserBolt[]>(
-    Array.from({ length: BOLT_POOL_SIZE }, () => ({
-      active: false, fromPlayer: true, x: 0, y: -100, z: 0, vx: 0, vz: 0, dmg: 0, life: 0, color: '#00e5ff',
+  const TRACER_POOL = 56;
+  const tracersRef = useRef<VulcanTracer[]>(
+    Array.from({ length: TRACER_POOL }, () => ({
+      active: false, x: 0, y: -120, z: 0, vx: 0, vy: 0, vz: 0, life: 0, isEnemy: false,
     }))
   );
-  const boltCursor = useRef(0);
+  const tracerCursor = useRef(0);
 
-  const CORE_POOL_SIZE = 24;
-  const coresRef = useRef<QuantumCore[]>(
-    Array.from({ length: CORE_POOL_SIZE }, () => ({
-      active: false, x: 0, y: -100, z: 0, xp: 0, heal: 0, life: 0,
+  const missilesRef = useRef<MissileProj[]>(
+    Array.from({ length: MISSILE_POOL }, () => ({
+      active: false, x: 0, y: -120, z: 0, vx: 0, vy: 0, vz: 0,
+      targetIdx: -1, targetX: 0, targetY: 1, targetZ: 0, age: 0, life: 0,
     }))
   );
-  const coreCursor = useRef(0);
+  const missileCursor = useRef(0);
 
-  const EXP_POOL_SIZE = 12;
-  const explosionsRef = useRef<ExplosionFx[]>(
-    Array.from({ length: EXP_POOL_SIZE }, () => ({
-      active: false, x: 0, y: -100, z: 0, age: 0, maxAge: 0.65, radius: 6, color: '#ff7b00',
-    }))
-  );
-  const expCursor = useRef(0);
+  const popupsRef = useRef<ActivePopup[]>([]);
+  const popupIdRef = useRef(1);
+  const calloutIdRef = useRef(1);
 
   const simRef = useRef({
     gear: 1,
@@ -535,48 +618,44 @@ function CombatSimulationRig({
     wheelSpin: 0,
     speedMs: 0,
     speedKmh: 0,
-    driftAngleDeg: 0,
-    driftActive: false,
-    driftScore: 0,
     distanceTraveled: 0,
     cameraTrauma: 0,
+    traumaX: 0,
+    traumaY: 0,
     wheelCompression: [0, 0, 0, 0],
     lastImpactTime: 0,
-
-    // Combat state
-    hp: getPlayerStatsForLevel(worldLevel).maxHp,
-    maxHp: getPlayerStatsForLevel(worldLevel).maxHp,
-    shield: getPlayerStatsForLevel(worldLevel).maxShield,
-    maxShield: getPlayerStatsForLevel(worldLevel).maxShield,
-    playerLevel: worldLevel,
-    playerXp: 0,
-    playerXpNext: getXpToNextLevel(worldLevel),
-    worldLevel,
     kills: 0,
-    killStreak: 0,
-    streakTimer: 0,
-    fireCooldown: 0,
-    railCooldown: 0, // seconds remaining
-    railMaxCd: 4.5,
-    railBeamTimer: 0,
-    railEndX: 0,
-    railEndZ: 0,
-    shieldBoostCooldown: 0,
-    shieldBoostMaxCd: 7.0,
-    shieldBoostTimer: 0,
-    shieldRegenDelay: 0,
-    repairing: false,
-    defeated: false,
-    lockedEnemyIdx: -1,
-    bossPending: false,
+    vulcanCd: 0,
+    missileCd: 0,
+    shockCd: 0,
+    thermalHeat: 0,
+    thermalOverheated: false,
+    thermalDmgAccum: 0,
+    muzzleToggle: 0,
+    turretYaw: 0,
+    turretPitch: 0,
+    muzzleFlash: 0,
+    barrelSpin: 0,
+    missilePodLift: 0,
+    hitstopTimer: 0,
+    slowmoTimer: 0,
+    hp: 100,
+    maxHp: 100,
+    shield: 50,
+    maxShield: 50,
   });
 
   const playerWheelSpinRef = useRef(0);
   const playerSteerRef = useRef(0);
   const playerBrakingRef = useRef(false);
   const playerNitroRef = useRef(false);
-  const playerShieldRef = useRef(false);
-  const carPosRef = useRef({ x: 0, y: 0.9, z: 32 });
+  const playerTurretYawRef = useRef(0);
+  const playerTurretPitchRef = useRef(0);
+  const playerMuzzleFlashRef = useRef(0);
+  const playerBarrelSpinRef = useRef(0);
+  const playerMissilePodRef = useRef(0);
+  const playerActiveWeaponRef = useRef<'vulcan' | 'missile' | 'laser' | 'shock'>('vulcan');
+  const carPosRef = useRef({ x: 0, y: 0.9, z: 18 });
   const sparkQueueRef = useRef<SparkTrigger[]>([]);
   const keysRef = useRef<Set<string>>(new Set());
   const telemetryAccum = useRef(0);
@@ -585,169 +664,31 @@ function CombatSimulationRig({
   const titleOrbitAngle = useRef(0.55);
   const lastPhaseRef = useRef<string>('title');
 
-  const syncEnemyRoster = useCallback(() => {
-    setEnemyRoster(
-      enemiesRef.current.map((e) => ({
-        id: e.id,
-        tier: e.tier.tier,
-        role: e.role,
-        active: e.active,
-      }))
-    );
-  }, []);
-
-  // Spawn an entire simultaneous mixed-level wave around player
-  const spawnWaveAtLevel = useCallback(
-    (level: number, cx: number, cz: number, alertBoss = true) => {
-      const plan = buildMixedWavePlan(level);
-      const slots = enemiesRef.current;
-      let spawnedBossName = '';
-
-      for (let i = 0; i < MAX_ACTIVE_ENEMIES; i++) {
-        const slot = slots[i];
-        if (i >= plan.length) {
-          slot.active = false;
-          slot.respawnTimer = 4.0;
-          continue;
-        }
-        const item = plan[i];
-        const stats = getEnemyStatsForLevel(item.level, item.role === 'boss', item.role === 'elite');
-        const isBoss = item.role === 'boss';
-        const pt = isBoss
-          ? { x: cx, z: cz - 46 }
-          : findOpenSpawnPoint(layout, cx, cz, 34, 74, i * 0.27 + level * 0.03);
-
-        slot.active = true;
-        slot.level = item.level;
-        slot.role = item.role;
-        slot.displayName = item.displayName;
-        slot.tier = item.tier;
-        slot.x = pt.x;
-        slot.y = 0;
-        slot.z = pt.z;
-        slot.vx = 0;
-        slot.vz = 0;
-        slot.yaw = Math.atan2(cx - pt.x, cz - pt.z);
-        slot.hp = stats.maxHp;
-        slot.maxHp = stats.maxHp;
-        slot.shield = stats.maxShield;
-        slot.maxShield = stats.maxShield;
-        slot.dmg = stats.laserDamage;
-        slot.topSpeed = stats.topSpeedMs;
-        slot.xpValue = stats.xpValue;
-        slot.fireTimer = 1.2 + i * 0.38;
-        slot.telegraphTimer = 0;
-        slot.beamActiveTimer = 0;
-        slot.respawnTimer = 0;
-        slot.shieldActiveRef.current = stats.maxShield > 0;
-        if (item.role === 'boss') spawnedBossName = item.displayName;
-      }
-
-      syncEnemyRoster();
-      if (spawnedBossName && alertBoss) {
-        useGameStore.getState().pushAlert({
-          tag: 'BOSS INBOUND',
-          headline: spawnedBossName,
-          detail: 'ESCORT FLEET DEPLOYED · SHATTER SHIELD TO DESTROY',
-          tone: 'red',
-        });
-        audioEngine.playEnemyChargeWhine();
-      }
-    },
-    [layout, syncEnemyRoster]
-  );
-
-  // Initial spawn right on Nexus Core plaza
+  // One-tap CAM RESET snaps camera immediately behind car
   useEffect(() => {
-    spawnWaveAtLevel(useGameStore.getState().worldLevel, 0, 32, false);
-  }, [spawnWaveAtLevel]);
+    if (camResetSignal === 0) return;
+    liveCameraInput.yawOffset = 0;
+    liveCameraInput.pitchDeg = 14;
+    liveCameraInput.lastSwipeMs = 0;
+  }, [camResetSignal]);
 
-  const spawnExplosion = useCallback((x: number, y: number, z: number, radius: number, color = '#ff7b00') => {
-    const e = explosionsRef.current[expCursor.current];
-    expCursor.current = (expCursor.current + 1) % EXP_POOL_SIZE;
-    e.active = true;
-    e.x = x;
-    e.y = y;
-    e.z = z;
-    e.age = 0;
-    e.maxAge = radius > 9 ? 0.95 : 0.6;
-    e.radius = radius;
-    e.color = color;
-    sparkQueueRef.current.push({ x, y: y + 0.8, z, intensity: radius > 9 ? 1.4 : 0.9 });
-  }, []);
-
-  const spawnCore = useCallback((x: number, z: number, xp: number, heal: number) => {
-    const c = coresRef.current[coreCursor.current];
-    coreCursor.current = (coreCursor.current + 1) % CORE_POOL_SIZE;
-    c.active = true;
-    c.x = x;
-    c.y = 1.1;
-    c.z = z;
-    c.xp = xp;
-    c.heal = heal;
-    c.life = 18;
-  }, []);
-
-  const spawnBolt = useCallback(
-    (fromPlayer: boolean, x: number, y: number, z: number, dirX: number, dirZ: number, speed: number, dmg: number, color: string) => {
-      const b = boltsRef.current[boltCursor.current];
-      boltCursor.current = (boltCursor.current + 1) % BOLT_POOL_SIZE;
-      b.active = true;
-      b.fromPlayer = fromPlayer;
-      b.x = x;
-      b.y = y;
-      b.z = z;
-      b.vx = dirX * speed;
-      b.vz = dirZ * speed;
-      b.dmg = dmg;
-      b.life = 1.65;
-      b.color = color;
-    },
-    []
-  );
-
-  // Handle restarts & Threat Level Jumps (LV 1..100)
+  // Reset player position on Restart
   useEffect(() => {
-    if (resetSignal === 0 && threatJumpSignal === 0) return;
-    const store = useGameStore.getState();
-    const L = store.worldLevel;
-    const pStats = getPlayerStatsForLevel(L);
-    const sim = simRef.current;
-
+    if (resetSignal === 0) return;
     const body = playerBodyRef.current;
     if (body) {
-      body.setTranslation({ x: 0, y: 0.95, z: 32 }, true);
+      body.setTranslation({ x: 0, y: 0.95, z: 18 }, true);
       body.setLinvel({ x: 0, y: 0, z: 0 }, true);
       body.setAngvel({ x: 0, y: 0, z: 0 }, true);
       const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.PI, 0));
       body.setRotation({ x: q.x, y: q.y, z: q.z, w: q.w }, true);
     }
+    liveCameraInput.yawOffset = 0;
+    liveCameraInput.pitchDeg = 14;
+    simRef.current.kills = 0;
+  }, [resetSignal]);
 
-    sim.hp = pStats.maxHp;
-    sim.maxHp = pStats.maxHp;
-    sim.shield = pStats.maxShield;
-    sim.maxShield = pStats.maxShield;
-    sim.playerLevel = L;
-    sim.playerXp = 0;
-    sim.playerXpNext = getXpToNextLevel(L);
-    sim.worldLevel = L;
-    sim.defeated = false;
-    sim.railCooldown = 0;
-    sim.shieldBoostCooldown = 0;
-    sim.shieldBoostTimer = 0;
-    sim.cameraTrauma = 0;
-    sim.bossPending = false;
-    if (resetSignal > 0 && threatJumpSignal === 0) {
-      sim.kills = 0;
-      sim.killStreak = 0;
-    }
-
-    for (const b of boltsRef.current) b.active = false;
-    for (const c of coresRef.current) c.active = false;
-    spawnWaveAtLevel(L, 0, 32, true);
-  }, [resetSignal, threatJumpSignal, spawnWaveAtLevel]);
-
-  // Unified keyboard listener (WASD + Space Fire/Drift + E Railbeam + Shift Shield Boost + C Cam + P Pause + M Mute)
+  // Desktop keyboard & mouse-drag camera look + left-click fire support
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const code = e.code;
@@ -771,12 +712,6 @@ function CombatSimulationRig({
         store.toggleAudioMuted();
         return;
       }
-      if (code === 'KeyE' && store.phase === 'playing') {
-        liveTouchInput.railTrigger = true;
-      }
-      if ((code === 'ShiftLeft' || code === 'ShiftRight' || code === 'KeyQ') && store.phase === 'playing') {
-        liveTouchInput.shieldTrigger = true;
-      }
       if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
         e.preventDefault();
       }
@@ -784,7 +719,7 @@ function CombatSimulationRig({
       keysRef.current.add(code);
     };
     const onKeyUp = (e: KeyboardEvent) => keysRef.current.delete(e.code);
-    const clearKeys = () => {
+    const clearAll = () => {
       keysRef.current.clear();
       liveTouchInput.throttle = 0;
       liveTouchInput.brake = 0;
@@ -795,13 +730,13 @@ function CombatSimulationRig({
     };
     window.addEventListener('keydown', onKeyDown, { passive: false });
     window.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', clearKeys);
-    document.addEventListener('visibilitychange', clearKeys);
+    window.addEventListener('blur', clearAll);
+    document.addEventListener('visibilitychange', clearAll);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
-      window.removeEventListener('blur', clearKeys);
-      document.removeEventListener('visibilitychange', clearKeys);
+      window.removeEventListener('blur', clearAll);
+      document.removeEventListener('visibilitychange', clearAll);
     };
   }, []);
 
@@ -815,149 +750,22 @@ function CombatSimulationRig({
     []
   );
 
-  // Damage helper for player
-  const damagePlayer = useCallback((rawDmg: number, sim: typeof simRef.current) => {
-    if (sim.defeated) return;
-    if (sim.shieldBoostTimer > 0) {
-      // Phase Boost Shield deflects 85% of laser fire!
-      rawDmg *= 0.15;
-      audioEngine.playShieldPing();
-    }
-    sim.shieldRegenDelay = 3.2;
-    let remaining = rawDmg;
-    if (sim.shield > 0) {
-      const absorbed = Math.min(sim.shield, remaining);
-      sim.shield -= absorbed;
-      remaining -= absorbed;
-      if (absorbed > 0) audioEngine.playShieldPing();
-    }
-    if (remaining > 0) {
-      sim.hp = Math.max(0, sim.hp - remaining);
-      sim.cameraTrauma = Math.min(1, sim.cameraTrauma + 0.25);
-    }
-    if (sim.hp <= 0) {
-      sim.defeated = true;
-      audioEngine.playExplosion(true);
-      spawnExplosion(carPosRef.current.x, carPosRef.current.y + 1.2, carPosRef.current.z, 12, '#ff2a44');
-      useGameStore.getState().setDefeated(true);
-    }
-  }, [spawnExplosion]);
-
-  // Damage & kill helper for enemies
-  const damageEnemy = useCallback(
-    (slot: EnemySlot, rawDmg: number, sim: typeof simRef.current, shredShield = false) => {
-      if (!slot.active) return;
-      let dmg = rawDmg;
-      if (shredShield && slot.shield > 0) {
-        slot.shield = Math.max(0, slot.shield - dmg * 1.8);
-      }
-      if (slot.shield > 0) {
-        const ab = Math.min(slot.shield, dmg);
-        slot.shield -= ab;
-        dmg -= ab;
-        if (slot.shield <= 0) slot.shieldActiveRef.current = false;
-      }
-      if (dmg > 0) slot.hp = Math.max(0, slot.hp - dmg);
-
-      if (slot.hp <= 0) {
-        const isBoss = slot.role === 'boss';
-        slot.active = false;
-        slot.telegraphTimer = 0;
-        slot.beamActiveTimer = 0;
-        slot.respawnTimer = isBoss ? 5.5 : 3.2;
-        sim.kills += 1;
-        sim.killStreak += 1;
-        sim.streakTimer = 6.5;
-        sim.cameraTrauma = Math.min(1, sim.cameraTrauma + (isBoss ? 0.85 : 0.35));
-
-        spawnExplosion(slot.x, 1.0, slot.z, isBoss ? 15 : 7.5, slot.tier.accentHex);
-        audioEngine.playExplosion(isBoss);
-
-        // Drop magnetized Quantum Upgrade Cores
-        const coreCount = isBoss ? 4 : slot.role === 'elite' ? 2 : 1;
-        for (let i = 0; i < coreCount; i++) {
-          spawnCore(
-            slot.x + (Math.random() - 0.5) * 4,
-            slot.z + (Math.random() - 0.5) * 4,
-            Math.round(slot.xpValue / coreCount),
-            isBoss ? 22 : 6
-          );
-        }
-
-        if (isBoss) {
-          useGameStore.getState().pushAlert({
-            tag: 'BOSS ELIMINATED',
-            headline: `${slot.displayName} DESTROYED`,
-            detail: `QUANTUM CORES DROPPED · STREAK x${sim.killStreak}`,
-            tone: 'amber',
-          });
-          // Advance world level slightly on boss takedown
-          const nextW = Math.min(100, sim.worldLevel + 1);
-          sim.worldLevel = nextW;
-          useGameStore.getState().setWorldLevel(nextW);
-        }
-        syncEnemyRoster();
-      }
-    },
-    [spawnExplosion, spawnCore, syncEnemyRoster]
-  );
-
-  // Grant XP & trigger live level-ups + Boss milestone waves every 10 levels!
-  const grantPlayerXp = useCallback(
-    (amount: number, sim: typeof simRef.current) => {
-      sim.playerXp += amount;
-      let leveled = false;
-      while (sim.playerLevel < 100 && sim.playerXp >= sim.playerXpNext) {
-        sim.playerXp -= sim.playerXpNext;
-        sim.playerLevel += 1;
-        sim.playerXpNext = getXpToNextLevel(sim.playerLevel);
-        const pStats = getPlayerStatsForLevel(sim.playerLevel);
-        sim.maxHp = pStats.maxHp;
-        sim.hp = Math.min(sim.maxHp, sim.hp + Math.round(pStats.maxHp * 0.45));
-        sim.maxShield = pStats.maxShield;
-        sim.shield = sim.maxShield;
-        leveled = true;
-      }
-      if (leveled) {
-        audioEngine.playLevelUp();
-        const store = useGameStore.getState();
-        store.setPlayerLevelState(sim.playerLevel);
-        if (sim.playerLevel > sim.worldLevel) {
-          sim.worldLevel = sim.playerLevel;
-          store.setWorldLevel(sim.playerLevel);
-        }
-        const milestone = sim.playerLevel % 10 === 0;
-        store.pushAlert({
-          tag: milestone ? 'EVOLUTION MILESTONE' : 'LEVEL UP',
-          headline: `PLAYER LV.${sim.playerLevel}`,
-          detail: milestone ? 'CHASSIS EVOLVED · BOSS WAVE ENGAGED' : 'WEAPONS & ARMOR UPGRADED',
-          tone: milestone ? 'amber' : 'cyan',
-        });
-        if (milestone) {
-          spawnWaveAtLevel(sim.playerLevel, carPosRef.current.x, carPosRef.current.z, true);
-        }
-      }
-    },
-    [spawnWaveAtLevel]
-  );
-
   const handlePlayerCollision = useCallback(() => {
     const body = playerBodyRef.current;
     if (!body) return;
     const now = performance.now();
     const sim = simRef.current;
-    if (sim.speedKmh < 32 || now - sim.lastImpactTime < 180) return;
+    if (sim.speedKmh < 30 || now - sim.lastImpactTime < 180) return;
     sim.lastImpactTime = now;
     const lv = body.linvel();
     const strength = THREE.MathUtils.clamp(Math.hypot(lv.x, lv.z) / 42, 0.2, 1.0);
     body.setLinvel({ x: lv.x * 0.8, y: Math.min(2.0, lv.y * 0.5), z: lv.z * 0.8 }, true);
-    sim.cameraTrauma = Math.min(1, sim.cameraTrauma + strength * 0.45);
+    sim.cameraTrauma = Math.min(1, sim.cameraTrauma + strength * 0.4);
     const p = body.translation();
     sparkQueueRef.current.push({ x: p.x, y: p.y + 0.4, z: p.z, intensity: strength });
     audioEngine.playGuardrailHit(strength);
   }, []);
 
-  // Main 60Hz Simulation Loop
   useFrame((_, rawDt) => {
     const dt = Math.min(rawDt, 0.033);
     const store = useGameStore.getState();
@@ -973,7 +781,7 @@ function CombatSimulationRig({
     if (keys.has('KeyA') || keys.has('ArrowLeft')) steer = -1;
     else if (keys.has('KeyD') || keys.has('ArrowRight')) steer = 1;
     const handbrake = liveTouchInput.handbrake || keys.has('Space');
-    const wantsFire = liveTouchInput.fire || keys.has('KeyF') || store.autoFire;
+    const boostKey = liveTouchInput.nitro || keys.has('ShiftLeft') || keys.has('ShiftRight');
 
     const pos = body.translation();
     const rot = body.rotation();
@@ -985,8 +793,7 @@ function CombatSimulationRig({
     const lv = body.linvel();
     const pYaw = Math.atan2(chassisFwd.x, chassisFwd.z);
 
-    const physicsActive =
-      store.phase === 'playing' && !store.photoMode && !store.garageOpen && !sim.defeated;
+    const physicsActive = store.phase === 'playing' && !store.photoMode && !store.garageOpen;
     const mass = Math.max(800, body.mass() || 1450);
 
     // 4-Wheel Rapier Raycast Suspension
@@ -1019,69 +826,26 @@ function CombatSimulationRig({
       }
     }
 
-    // Cooldowns & Phase Shield Boost
-    sim.fireCooldown = Math.max(0, sim.fireCooldown - dt);
-    sim.railCooldown = Math.max(0, sim.railCooldown - dt);
-    sim.railBeamTimer = Math.max(0, sim.railBeamTimer - dt);
-    sim.shieldBoostCooldown = Math.max(0, sim.shieldBoostCooldown - dt);
-    sim.shieldBoostTimer = Math.max(0, sim.shieldBoostTimer - dt);
-    sim.shieldRegenDelay = Math.max(0, sim.shieldRegenDelay - dt);
-    if (sim.streakTimer > 0) {
-      sim.streakTimer -= dt;
-      if (sim.streakTimer <= 0) sim.killStreak = 0;
-    }
-
-    if (liveTouchInput.shieldTrigger) {
-      liveTouchInput.shieldTrigger = false;
-      if (physicsActive && sim.shieldBoostCooldown <= 0) {
-        sim.shieldBoostTimer = 2.4;
-        sim.shieldBoostCooldown = sim.shieldBoostMaxCd;
-        sim.nitroActive = true;
-        audioEngine.playShieldPing();
-      }
-    }
-    const boostOn = sim.shieldBoostTimer > 0;
-    sim.nitroActive = boostOn || (liveTouchInput.nitro && sim.nitro > 0.05);
-    playerShieldRef.current = boostOn;
-
-    // Passive Shield regen
-    if (physicsActive && sim.shieldRegenDelay <= 0 && sim.shield < sim.maxShield) {
-      sim.shield = Math.min(sim.maxShield, sim.shield + sim.maxShield * 0.14 * dt);
-    }
-
-    // 5 Glowing Nanite Repair Pads
-    let onPad = false;
-    for (let i = 0; i < layout.repairPads.length; i++) {
-      const pad = layout.repairPads[i];
-      if (Math.hypot(pos.x - pad.x, pos.z - pad.z) <= pad.radius) {
-        onPad = true;
-        if (physicsActive) {
-          sim.hp = Math.min(sim.maxHp, sim.hp + sim.maxHp * 0.28 * dt);
-          sim.shield = Math.min(sim.maxShield, sim.shield + sim.maxShield * 0.45 * dt);
-        }
-        break;
-      }
-    }
-    sim.repairing = onPad;
-
-    // Driving physics
+    // Driving dynamics with smooth speed-sensitive stability damping
     let fwdVel = lv.x * chassisFwd.x + lv.z * chassisFwd.z;
     let latVel = lv.x * chassisRight.x + lv.z * chassisRight.z;
     const speedAbs = Math.hypot(lv.x, lv.z);
-    const gripMult = store.weather === 'rain' ? 0.84 : 1.0;
+    const gripMult = store.weather === 'rain' ? 0.85 : 1.0;
 
     const maxSteerRad = (28 * Math.PI) / 180;
-    const steerScale = 1.0 - THREE.MathUtils.clamp(speedAbs / 110, 0, 0.42);
-    const targetSteer = -steer * maxSteerRad * steerScale;
-    sim.steeringAngle += (targetSteer - sim.steeringAngle) * (1 - Math.exp(-12 * dt));
+    const stabilityDamp = 1.0 - THREE.MathUtils.clamp(speedAbs / 100, 0, 0.48);
+    const targetSteer = -steer * maxSteerRad * stabilityDamp;
+    sim.steeringAngle += (targetSteer - sim.steeringAngle) * (1 - Math.exp(-13 * dt));
 
-    // Gearbox & RPM
+    const wantsBoost = physicsActive && boostKey && sim.nitro > 0.05 && throttle > 0.05;
+    sim.nitroActive = wantsBoost;
+    sim.nitro = wantsBoost ? Math.max(0, sim.nitro - 0.28 * dt) : Math.min(1, sim.nitro + 0.14 * dt);
+
+    // 6-speed gearbox & RPM
     if (fwdVel < -0.8 && brake > 0.1 && throttle < 0.1) {
-      sim.gear = -1;
-      sim.gearLabel = 'R';
+      sim.gear = -1; sim.gearLabel = 'R';
     } else if (speedAbs < 0.4 && throttle < 0.05 && brake < 0.05) {
-      sim.gear = 0;
-      sim.gearLabel = 'N';
+      sim.gear = 0; sim.gearLabel = 'N';
     } else {
       if (sim.gear <= 0) sim.gear = 1;
       if (sim.gear < 6 && fwdVel > GEAR_MAX_SPEED_MS[sim.gear] * 0.91) sim.gear++;
@@ -1097,19 +861,17 @@ function CombatSimulationRig({
     if (physicsActive && groundedWheels > 0) {
       const torque = evaluateTorqueCurve(sim.rpm);
       const gearBoost = sim.gear >= 1 ? 1.38 - sim.gear * 0.07 : 0.75;
-      const pStats = getPlayerStatsForLevel(sim.playerLevel);
       let longAccel = 0;
-      if (throttle > 0.01 || boostOn) {
-        const effThr = Math.max(throttle, boostOn ? 1 : 0);
-        longAccel += effThr * (26 * gearBoost * torque + (boostOn ? 24 : 0));
+      if (throttle > 0.01) {
+        longAccel += throttle * (25.5 * gearBoost * torque + (wantsBoost ? 22 : 0));
       }
       if (brake > 0.01) {
         longAccel -= fwdVel > 0.8 ? brake * 36 * gripMult : brake * 14;
       }
-      const maxSpd = boostOn ? 94.5 : Math.max(66, pStats.topSpeedMs);
+      const maxSpd = wantsBoost ? 94.5 : 74;
       if (fwdVel > maxSpd && longAccel > 0) longAccel = 0;
 
-      const lateralGrip = (handbrake ? 2.4 : 8.8) * gripMult;
+      const lateralGrip = (handbrake ? 2.4 : 9.2) * gripMult;
       const dLat = -latVel * (1 - Math.exp(-lateralGrip * dt));
       body.applyImpulse(
         {
@@ -1120,17 +882,17 @@ function CombatSimulationRig({
         true
       );
 
-      // Gentle upward launch on jump ramps
+      // Gentle upward kick on dual Nexus jump ramps
       for (let i = 0; i < layout.ramps.length; i++) {
         const r = layout.ramps[i];
-        if (Math.hypot(pos.x - r.x, pos.z - r.z) < 9.5 && speedAbs > 18 && pos.y < 2.2) {
-          body.applyImpulse({ x: 0, y: mass * 12.5 * dt, z: 0 }, true);
+        if (Math.hypot(pos.x - r.x, pos.z - r.z) < 9.2 && speedAbs > 16 && pos.y < 2.2) {
+          body.applyImpulse({ x: 0, y: mass * 12.2 * dt, z: 0 }, true);
         }
       }
 
       const dirSign = fwdVel >= -0.25 ? 1 : -1;
-      const turnRamp = THREE.MathUtils.clamp(speedAbs / 5.0, 0, 1);
-      const targetYawRate = sim.steeringAngle * 2.6 * dirSign * turnRamp;
+      const turnRamp = THREE.MathUtils.clamp(speedAbs / 4.8, 0, 1);
+      const targetYawRate = sim.steeringAngle * 2.55 * dirSign * turnRamp;
       const av = body.angvel();
       body.setAngvel(
         {
@@ -1145,7 +907,6 @@ function CombatSimulationRig({
       body.setAngvel({ x: 0, y: 0, z: 0 }, true);
     }
 
-    // Clamp player cleanly outside SE coastline seawall & skyscraper footprints
     const clampedP = resolveCityCollision(layout, pos.x, pos.z, 2.3);
     if (clampedP.collided && physicsActive) {
       body.setTranslation({ x: clampedP.x, y: pos.y, z: clampedP.z }, true);
@@ -1158,402 +919,850 @@ function CombatSimulationRig({
     sim.wheelSpin += ((newLv.x * chassisFwd.x + newLv.z * chassisFwd.z) / 0.36) * dt;
     sim.cameraTrauma = Math.max(0, sim.cameraTrauma - dt * 1.4);
 
-    // ── Auto-Lock Target Selection (42° Forward Cone) ──
-    const slots = enemiesRef.current;
-    let lockedIdx = -1;
-    let bestScore = Infinity;
-    for (let i = 0; i < MAX_ACTIVE_ENEMIES; i++) {
-      const e = slots[i];
-      if (!e.active) continue;
-      const dx = e.x - pos.x;
-      const dz = e.z - pos.z;
-      const dist = Math.hypot(dx, dz);
-      if (dist > 145 || dist < 1) continue;
-      const dot = (dx * chassisFwd.x + dz * chassisFwd.z) / dist;
-      if (dot >= AUTO_LOCK_COS) {
-        const wall = raycastCityBuildings(layout, pos.x, pos.z, dx / dist, dz / dist, dist);
-        if (!wall.hit && dist < bestScore) {
-          bestScore = dist;
-          lockedIdx = i;
-        }
-      }
-    }
-    sim.lockedEnemyIdx = lockedIdx;
+    // ── Hitstop & 0.35x Slow-Motion Kill Choreography Step ──
+    const hs = stepHitstopAndSlowmo(sim.hitstopTimer, sim.slowmoTimer, rawDt);
+    sim.hitstopTimer = hs.hitstopTimer;
+    sim.slowmoTimer = hs.slowmoTimer;
+    const combatDt = dt * hs.timeScale;
+    const fx = fxApiRef.current;
 
-    // ── Player Primary Auto-Lock Pulse Laser ──
-    const pStats = getPlayerStatsForLevel(sim.playerLevel);
-    if (physicsActive && wantsFire && sim.fireCooldown <= 0 && lockedIdx >= 0) {
-      const tgt = slots[lockedIdx];
-      const dx = tgt.x - pos.x;
-      const dz = tgt.z - pos.z;
-      const dist = Math.max(1, Math.hypot(dx, dz));
-      sim.fireCooldown = 1 / pStats.fireRate;
-      const boltColor = sim.playerLevel >= 80 ? '#facc15' : sim.playerLevel >= 50 ? '#c084fc' : '#00e5ff';
-      const turretPairs = sim.playerLevel >= 50 ? 2 : 1;
-      for (let t = 0; t < turretPairs; t++) {
-        const side = turretPairs === 1 ? 0 : t === 0 ? 0.52 : -0.52;
-        spawnBolt(
-          true,
-          pos.x + chassisFwd.x * 1.8 + chassisRight.x * side,
-          pos.y + 0.95,
-          pos.z + chassisFwd.z * 1.8 + chassisRight.z * side,
-          dx / dist,
-          dz / dist,
-          135,
-          pStats.laserDamage * (turretPairs === 2 ? 0.65 : 1),
-          boltColor
-        );
-      }
-      audioEngine.playLaserPew(true);
-    }
+    const pushDamageFeedback = (
+      wx: number, wy: number, wz: number,
+      value: number, color: string, isCrit: boolean
+    ) => {
+      const storeT = useGameStore.getState().telemetry;
+      storeT.hitMarkerSeq += 1;
+      storeT.hitMarkerCrit = isCrit;
+      if (popupsRef.current.length >= 16) popupsRef.current.shift();
+      popupsRef.current.push({
+        id: popupIdRef.current++,
+        wx, wy, wz,
+        value: Math.round(value),
+        color,
+        age: 0,
+        dur: 0.65,
+        isCrit,
+      });
+      audioEngine.playHitMarker(isCrit);
+    };
 
-    // ── Player Heavy Charged Rail-Laser Beam (piercing + knockback + armor shatter!) ──
-    if (liveTouchInput.railTrigger) {
-      liveTouchInput.railTrigger = false;
-      if (physicsActive && sim.railCooldown <= 0) {
-        sim.railCooldown = sim.railMaxCd;
-        sim.railBeamTimer = 0.28;
-        let aimX = chassisFwd.x;
-        let aimZ = chassisFwd.z;
-        if (lockedIdx >= 0) {
-          const tgt = slots[lockedIdx];
-          const d = Math.max(1, Math.hypot(tgt.x - pos.x, tgt.z - pos.z));
-          aimX = (tgt.x - pos.x) / d;
-          aimZ = (tgt.z - pos.z) / d;
-        }
-        const wallHit = raycastCityBuildings(layout, pos.x, pos.z, aimX, aimZ, 165);
-        sim.railEndX = wallHit.x;
-        sim.railEndZ = wallHit.z;
-        const beamLen = wallHit.dist;
-        const railDmg = pStats.laserDamage * 5.2;
+    const pushCallout = (text: string, tone: 'cyan' | 'amber' | 'red' | 'white' = 'amber') => {
+      const storeT = useGameStore.getState().telemetry;
+      storeT.tacticalCallout = {
+        id: calloutIdRef.current++,
+        text,
+        tone,
+        remaining: 1.5,
+      };
+    };
 
-        // Piercing line check against all enemies
-        for (let i = 0; i < MAX_ACTIVE_ENEMIES; i++) {
-          const e = slots[i];
-          if (!e.active) continue;
-          const rx = e.x - pos.x;
-          const rz = e.z - pos.z;
-          const along = rx * aimX + rz * aimZ;
-          if (along < 0 || along > beamLen) continue;
-          const perp = Math.abs(rx * -aimZ + rz * aimX);
-          if (perp <= 4.2 * e.tier.scale) {
-            damageEnemy(e, railDmg, sim, true);
-            e.vx += aimX * 26;
-            e.vz += aimZ * 26;
-            sparkQueueRef.current.push({ x: e.x, y: 1.2, z: e.z, intensity: 1.1 });
-          }
-        }
-        sim.cameraTrauma = Math.min(1, sim.cameraTrauma + 0.55);
-        audioEngine.playHeavyRailbeam();
-      }
-    }
+    // Helper: Apply damage, localized part detachment, tire burst & barrel-roll death to an enemy
+    const applyEnemyHit = (
+      p: PatrolCar,
+      hitX: number, hitY: number, hitZ: number,
+      dmg: number,
+      kind: 'kinetic' | 'blast' | 'thermal' | 'shock',
+      blastDirX = 0, blastDirZ = 0
+    ) => {
+      if (p.respawnTimer > 0 || p.dyingTimer > 0) return;
 
-    // Update Railgun Beam Visual
-    if (railBeamMeshRef.current) {
-      if (sim.railBeamTimer > 0) {
-        orientBeamMesh(
-          railBeamMeshRef.current,
-          pos.x + chassisFwd.x * 2.0,
-          pos.y + 1.05,
-          pos.z + chassisFwd.z * 2.0,
-          sim.railEndX,
-          pos.y + 1.05,
-          sim.railEndZ,
-          0.42 * (sim.railBeamTimer / 0.28) + 0.14
-        );
+      // Convert hit point into enemy car's local space to classify zone + tire burst!
+      const dx = hitX - p.x;
+      const dz = hitZ - p.z;
+      const cosY = Math.cos(-p.yaw);
+      const sinY = Math.sin(-p.yaw);
+      const lx = dx * cosY + dz * sinY;
+      const lz = -dx * sinY + dz * cosY;
+      const zoneInfo = detectCarHitZone(lx, hitY, lz);
+
+      let isCrit = false;
+
+      // Shield strips extra fast against Electric Shock
+      if (p.shield > 0) {
+        const sDmg = kind === 'shock' ? dmg * 2.4 : dmg;
+        const absorbed = Math.min(p.shield, sDmg);
+        p.shield -= absorbed;
+        const remain = Math.max(0, dmg - absorbed * (kind === 'shock' ? 0.5 : 1));
+        p.hp -= remain;
       } else {
-        railBeamMeshRef.current.visible = false;
+        p.hp -= dmg;
       }
-    }
 
-    // ── Enemy AI, Flanking, Skyscraper-Blocked Lasers & Ram Takedowns ──
-    let activeCount = 0;
-    let activeBoss: ActiveBossHud | null = null;
-    for (let i = 0; i < MAX_ACTIVE_ENEMIES; i++) {
-      const e = slots[i];
-      const grp = enemyGroupRefs.current[i];
-      const teleMesh = enemyTelegraphRefs.current[i];
-      const beamMesh = enemyBeamRefs.current[i];
+      // Tire Burst mechanic on kinetic/explosive lower-flank hits
+      if ((kind === 'kinetic' || kind === 'blast') && zoneInfo.tireCorner) {
+        const corner = zoneInfo.tireCorner;
+        if (!p.burstTiresRef.current[corner]) {
+          p.burstTiresRef.current[corner] = true;
+          isCrit = true;
+          audioEngine.playTireBurst();
+          fx?.spawnFireSmoke(hitX, 0.35, hitZ, 4, true);
+          fx?.spawnSparks(hitX, 0.35, hitZ, lx > 0 ? 1 : -1, 0.4, 0, 14, 0xfff3c4, 11);
+          pushCallout('TIRE BURST', 'amber');
+        }
+      }
 
-      if (!e.active) {
-        if (grp) grp.visible = false;
-        if (teleMesh) teleMesh.visible = false;
-        if (beamMesh) beamMesh.visible = false;
-        if (physicsActive) {
-          e.respawnTimer -= dt;
-          if (e.respawnTimer <= 0) {
-            const pt = findOpenSpawnPoint(layout, pos.x, pos.z, 48, 88, Math.random() * 5);
-            const lvl = Math.max(1, Math.min(100, sim.worldLevel + (i % 3) - 1));
-            const planItem = buildMixedWavePlan(lvl)[i % 6] || buildMixedWavePlan(lvl)[0];
-            const stats = getEnemyStatsForLevel(planItem.level, false, planItem.role === 'elite');
-            e.active = true;
-            e.level = planItem.level;
-            e.role = planItem.role === 'boss' ? 'elite' : planItem.role;
-            e.tier = planItem.tier;
-            e.displayName = `LV.${planItem.level} · ${planItem.tier.name}`;
-            e.x = pt.x; e.z = pt.z; e.vx = 0; e.vz = 0;
-            e.hp = stats.maxHp; e.maxHp = stats.maxHp;
-            e.shield = stats.maxShield; e.maxShield = stats.maxShield;
-            e.dmg = stats.laserDamage; e.topSpeed = stats.topSpeedMs; e.xpValue = stats.xpValue;
-            e.shieldActiveRef.current = stats.maxShield > 0;
-            e.fireTimer = 1.6; e.telegraphTimer = 0; e.beamActiveTimer = 0;
-            syncEnemyRoster();
+      // Dual-state car part detachment (into 24-body Rapier debris ring buffer!)
+      if (
+        (kind === 'blast' || p.hp < p.maxHp * 0.65 || p.hp <= 0) &&
+        !p.detachedZones.has(zoneInfo.zone)
+      ) {
+        p.detachedZones.add(zoneInfo.zone);
+        isCrit = true;
+        fx?.spawnCarPart(
+          hitX, Math.max(0.85, hitY), hitZ,
+          lx * 3.5 + blastDirX * 8 + (Math.random() - 0.5) * 6,
+          6.5 + Math.random() * 5.5,
+          lz * 2.5 + blastDirZ * 8 + (Math.random() - 0.5) * 6,
+          zoneInfo.zone,
+          p.paintHex
+        );
+      }
+
+      // TSL Thermal Metal Melting world-space hit point + scorch
+      if (kind === 'thermal') {
+        p.meltTargetRef.current.x = hitX;
+        p.meltTargetRef.current.y = hitY;
+        p.meltTargetRef.current.z = hitZ;
+        p.meltTargetRef.current.intensity = Math.min(1.0, p.meltTargetRef.current.intensity + 0.55);
+        p.meltTargetRef.current.scorch = Math.min(1.0, p.meltTargetRef.current.scorch + 0.35);
+      }
+
+      // Electric Shock stun for 2.2 seconds
+      if (kind === 'shock') {
+        p.stunTimerRef.current = SHOCK_STUN_SECONDS;
+        p.telegraphActive = false;
+      }
+
+      const dmgColor =
+        kind === 'kinetic' ? '#F8FAFC' : kind === 'shock' ? '#38BDF8' : '#FB923C';
+      pushDamageFeedback(hitX, hitY + 0.9, hitZ, dmg, dmgColor, isCrit || kind === 'blast');
+
+      // Dramatic Kill Choreography: upward barrel-roll + ejected hood/doors + 65ms hitstop + 0.35x slowmo!
+      if (p.hp <= 0) {
+        p.hp = 0;
+        p.dyingTimer = 1.4;
+        p.telegraphActive = false;
+        const upPower = kind === 'blast' ? 14.5 : 10.5;
+        p.vx = blastDirX * 14 + (Math.random() - 0.5) * 8;
+        p.vy = upPower;
+        p.vz = blastDirZ * 14 + (Math.random() - 0.5) * 8;
+        p.angRoll = (Math.random() > 0.5 ? 1 : -1) * 7.8;
+        p.angPitch = (Math.random() - 0.5) * 4.5;
+        p.angYaw = (Math.random() - 0.5) * 5.0;
+
+        // Eject Hood + Doors upward
+        const eject: CarDetachZone[] = ['Hood', 'LeftDoor', 'RightDoor'];
+        for (const z of eject) {
+          if (!p.detachedZones.has(z)) {
+            p.detachedZones.add(z);
+            fx?.spawnCarPart(
+              p.x, 1.15, p.z,
+              (Math.random() - 0.5) * 12,
+              8.5 + Math.random() * 5.5,
+              (Math.random() - 0.5) * 12,
+              z,
+              p.paintHex
+            );
           }
+        }
+
+        sim.kills += 1;
+        sim.hitstopTimer = HITSTOP_SECONDS;
+        sim.slowmoTimer = SLOWMO_SECONDS;
+        sim.cameraTrauma = Math.min(1, sim.cameraTrauma + (kind === 'blast' ? 0.95 : 0.65));
+        audioEngine.playExplosion(kind === 'blast');
+        fx?.spawnFireSmoke(p.x, 1.0, p.z, 18, true);
+        fx?.spawnShockwave(p.x, 0.8, p.z, kind === 'blast' ? 10 : 6.5);
+        fx?.triggerExplosionFlash(p.x, 1.1, p.z);
+        fx?.spawnQuantumCore(p.x, p.z);
+        pushCallout('BARREL ROLL KILL', 'red');
+      }
+    };
+
+    // ── Active 5-Car Patrol Skirmishes + Tire Rim-Drag + Return Fire + Laser Sightlines ──
+    const patrols = patrolsRef.current;
+    let maxRimGrind = 0;
+    for (let i = 0; i < PATROL_COUNT; i++) {
+      const p = patrols[i];
+      const grp = patrolGroupRefs.current[i];
+
+      if (p.respawnTimer > 0) {
+        if (grp) grp.visible = false;
+        const em = enemyLaserRefs.current[i];
+        if (em) em.visible = false;
+        p.respawnTimer -= combatDt;
+        if (p.respawnTimer <= 0) {
+          // Respawn cleanly 2 blocks away
+          const route = PATROL_ROUTES[p.routeIdx];
+          const wp = route[0];
+          const angle = Math.atan2(wp[0] - pos.x, wp[1] - pos.z);
+          p.x = pos.x + Math.sin(angle) * 115;
+          p.z = pos.z + Math.cos(angle) * 115;
+          const safe = resolveCityCollision(layout, p.x, p.z, 3.0);
+          p.x = safe.x; p.z = safe.z;
+          p.y = 0.04; p.roll = 0; p.pitch = 0;
+          p.hp = p.maxHp; p.shield = p.maxShield;
+          p.dyingTimer = 0;
+          p.burstTiresRef.current = { FL: false, FR: false, RL: false, RR: false };
+          p.stunTimerRef.current = 0;
+          p.meltTargetRef.current = { x: 0, y: -100, z: 0, intensity: 0, scorch: 0 };
+          p.detachedZones.clear();
+          p.telegraphActive = false;
         }
         continue;
       }
 
-      activeCount++;
-      if (e.role === 'boss') {
-        activeBoss = {
-          name: e.displayName,
-          level: e.level,
-          tier: e.tier.tier,
-          hp: e.hp,
-          maxHp: e.maxHp,
-          shield: e.shield,
-          maxShield: e.maxShield,
-          accentHex: e.tier.accentHex,
-        };
+      // Cool down Thermal Metal Melting glow slowly over time
+      p.meltTargetRef.current.intensity = Math.max(0, p.meltTargetRef.current.intensity - combatDt * 0.42);
+
+      // Barrel-roll burning wreck choreography when dyingTimer > 0
+      if (p.dyingTimer > 0) {
+        p.dyingTimer -= combatDt;
+        p.vy -= 22 * combatDt;
+        p.x += p.vx * combatDt;
+        p.y += p.vy * combatDt;
+        p.z += p.vz * combatDt;
+        if (p.y < 0.25) {
+          p.y = 0.25;
+          p.vy = Math.abs(p.vy) * 0.32;
+          p.vx *= 0.72; p.vz *= 0.72;
+          fx?.spawnSparks(p.x, 0.3, p.z, 0, 1, 0, 4, 0xff9d2e, 7);
+        }
+        p.roll += p.angRoll * combatDt;
+        p.pitch += p.angPitch * combatDt;
+        p.yaw += p.angYaw * combatDt;
+        if (Math.random() < combatDt * 18) {
+          fx?.spawnFireSmoke(p.x, p.y + 0.6, p.z, 2, true);
+        }
+        const wall = resolveCityCollision(layout, p.x, p.z, 2.3);
+        if (wall.collided) {
+          p.x = wall.x; p.z = wall.z;
+          p.vx = -p.vx * 0.4; p.vz = -p.vz * 0.4;
+          fx?.spawnSparks(p.x, p.y + 0.6, p.z, 0, 0.6, 0, 8, 0xff9d2e, 9);
+        }
+        if (grp) {
+          grp.visible = true;
+          grp.position.set(p.x, p.y, p.z);
+          grp.rotation.set(p.pitch, p.yaw, p.roll);
+        }
+        const em = enemyLaserRefs.current[i];
+        if (em) em.visible = false;
+        if (p.dyingTimer <= 0) {
+          p.respawnTimer = 4.5;
+        }
+        continue;
       }
 
-      const dxP = pos.x - e.x;
-      const dzP = pos.z - e.z;
-      const distP = Math.max(0.1, Math.hypot(dxP, dzP));
-      const toPX = dxP / distP;
-      const toPZ = dzP / distP;
+      // Check tire bursts for suspension drop tilt + erratic drag + white-hot rim-grind sparks!
+      const bt = p.burstTiresRef.current;
+      const anyLeftPopped = bt.FL || bt.RL;
+      const anyRightPopped = bt.FR || bt.RR;
+      const tireCountPopped = (bt.FL ? 1 : 0) + (bt.FR ? 1 : 0) + (bt.RL ? 1 : 0) + (bt.RR ? 1 : 0);
+      const targetTiltZ = (anyLeftPopped ? -0.14 : 0) + (anyRightPopped ? 0.14 : 0);
+      const targetTiltX = (bt.FL || bt.FR ? 0.08 : 0) - (bt.RL || bt.RR ? 0.08 : 0);
+      const dropY = tireCountPopped > 0 ? -0.25 : 0;
+      p.roll += (targetTiltZ - p.roll) * Math.min(1, combatDt * 8);
+      p.pitch += (targetTiltX - p.pitch) * Math.min(1, combatDt * 8);
 
-      if (physicsActive) {
-        // Flanking navigation: close gap until ~26m, then orbit around player flanks
-        const desiredSpeed = distP > 28 ? e.topSpeed * 0.72 : e.topSpeed * 0.42;
-        const flankMix = distP < 38 ? 0.65 : 0.22;
-        const steerX = toPX * (1 - flankMix) + (-toPZ * e.flankSide) * flankMix;
-        const steerZ = toPZ * (1 - flankMix) + (toPX * e.flankSide) * flankMix;
-        const sLen = Math.max(0.01, Math.hypot(steerX, steerZ));
+      const isStunned = p.stunTimerRef.current > 0;
+      if (isStunned) {
+        p.stunTimerRef.current = Math.max(0, p.stunTimerRef.current - combatDt);
+      }
 
-        e.vx += ((steerX / sLen) * desiredSpeed - e.vx) * Math.min(1, dt * 3.0);
-        e.vz += ((steerZ / sLen) * desiredSpeed - e.vz) * Math.min(1, dt * 3.0);
-        e.x += e.vx * dt;
-        e.z += e.vz * dt;
+      if (physicsActive && !isStunned) {
+        const distToPlayer = Math.hypot(pos.x - p.x, pos.z - p.z);
+        const route = PATROL_ROUTES[p.routeIdx];
+        const wp = route[p.wpIdx];
+        let tgtX = wp[0];
+        let tgtZ = wp[1];
 
-        // Avoid skyscrapers & slide cleanly around city blocks
-        const cRes = resolveCityCollision(layout, e.x, e.z, 2.5 * e.tier.scale);
-        if (cRes.collided) {
-          e.x = cRes.x;
-          e.z = cRes.z;
-          e.flankSide *= -1;
-          e.vx = cRes.nx * 14 - cRes.nz * 10 * e.flankSide;
-          e.vz = cRes.nz * 14 + cRes.nx * 10 * e.flankSide;
+        // Engage player dynamically within 25–95 meters so combat stays close & visceral!
+        if (distToPlayer < 95 && distToPlayer > 28) {
+          tgtX = pos.x + Math.sin(i * 1.4 + performance.now() * 0.0005) * 24;
+          tgtZ = pos.z + Math.cos(i * 1.4 + performance.now() * 0.0005) * 24;
+        } else if (Math.hypot(wp[0] - p.x, wp[1] - p.z) < 10) {
+          p.wpIdx = (p.wpIdx + 1) % route.length;
         }
 
-        // Player Ram Takedown vs Enemy Collision
-        if (distP < 3.6 + e.tier.scale * 1.4) {
-          const pushX = (e.x - pos.x) / distP;
-          const pushZ = (e.z - pos.z) / distP;
-          e.x += pushX * 2.2;
-          e.z += pushZ * 2.2;
-          e.vx += pushX * 24;
-          e.vz += pushZ * 24;
-          const ramDmg = boostOn ? pStats.laserDamage * 3.8 : sim.speedKmh > 120 ? pStats.laserDamage * 1.4 : 0;
-          if (ramDmg > 0) {
-            damageEnemy(e, ramDmg, sim, boostOn);
-            sparkQueueRef.current.push({ x: (e.x + pos.x) * 0.5, y: 0.9, z: (e.z + pos.z) * 0.5, intensity: 1.0 });
-            audioEngine.playGuardrailHit(0.95);
-          }
-        }
-
-        // Smooth heading facing movement or player when aiming
-        const spd = Math.hypot(e.vx, e.vz);
-        const targetYaw = e.telegraphTimer > 0 ? Math.atan2(toPX, toPZ) : spd > 1.5 ? Math.atan2(e.vx, e.vz) : Math.atan2(toPX, toPZ);
-        let dYaw = targetYaw - e.yaw;
+        const tYaw = Math.atan2(tgtX - p.x, tgtZ - p.z);
+        let dYaw = tYaw - p.yaw;
         while (dYaw > Math.PI) dYaw -= Math.PI * 2;
         while (dYaw < -Math.PI) dYaw += Math.PI * 2;
-        e.yaw += dYaw * Math.min(1, dt * 6);
-        e.wheelSpin += (spd / 0.36) * dt;
-        e.spinRef.current = e.wheelSpin;
+        // Erratic steering drag when a tire is popped!
+        const erraticDrag = ((anyLeftPopped ? -0.45 : 0) + (anyRightPopped ? 0.45 : 0)) * combatDt;
+        p.yaw += dYaw * Math.min(1, combatDt * 3.8) + erraticDrag;
 
-        // Telegraph & Firing (blocked by skyscrapers!)
-        const wallCheck = raycastCityBuildings(layout, e.x, e.z, toPX, toPZ, distP);
-        if (e.beamActiveTimer > 0) {
-          e.beamActiveTimer -= dt;
-        } else if (e.telegraphTimer > 0) {
-          e.telegraphTimer -= dt;
-          e.beamEndX = wallCheck.x;
-          e.beamEndZ = wallCheck.z;
-          if (e.telegraphTimer <= 0) {
-            e.beamActiveTimer = 0.24;
-            if (!wallCheck.hit && distP < 120) {
-              damagePlayer(e.dmg * (e.role === 'boss' ? 1.8 : 1.15), sim);
-            }
-            audioEngine.playLaserPew(false);
-            e.fireTimer = e.role === 'boss' ? 2.4 : 3.2;
-          }
+        const moveSpd = p.speed * (1 - tireCountPopped * 0.14);
+        const vx = Math.sin(p.yaw) * moveSpd;
+        const vz = Math.cos(p.yaw) * moveSpd;
+        const nx = p.x + vx * combatDt;
+        const nz = p.z + vz * combatDt;
+        const col = resolveCityCollision(layout, nx, nz, 2.5);
+        if (col.collided) {
+          p.x = col.x; p.z = col.z;
+          p.wpIdx = (p.wpIdx + 1) % route.length;
+          // Heavy orange wall-grind sparks when damaged cars scrape skyscrapers!
+          fx?.spawnSparks(p.x, 0.75, p.z, 0, 0.4, 0, 5, 0xff8a2a, 8);
         } else {
-          e.fireTimer -= dt;
-          if (e.fireTimer <= 0 && distP < 115 && !wallCheck.hit) {
-            if (e.role === 'boss' || e.role === 'elite') {
-              e.telegraphTimer = 0.75;
-              e.beamEndX = wallCheck.x;
-              e.beamEndZ = wallCheck.z;
-              audioEngine.playEnemyChargeWhine();
-            } else {
-              spawnBolt(false, e.x + toPX * 2.2, 0.95, e.z + toPZ * 2.2, toPX, toPZ, 76, e.dmg, e.tier.accentHex);
-              audioEngine.playLaserPew(false);
-              e.fireTimer = 1.9 + Math.random() * 0.9;
-            }
-          }
+          p.x = nx; p.z = nz;
         }
+        p.wheelSpin += (moveSpd / 0.36) * combatDt;
+        p.spinRef.current = p.wheelSpin;
+
+        // Continuous white-hot rooster-tail spark stream grinding from bare metal rim
+        if (tireCountPopped > 0 && Math.random() < combatDt * 24) {
+          const sx = p.x + (anyLeftPopped ? Math.cos(p.yaw) * 0.9 : -Math.cos(p.yaw) * 0.9);
+          const sz = p.z + (anyLeftPopped ? -Math.sin(p.yaw) * 0.9 : Math.sin(p.yaw) * 0.9);
+          fx?.spawnSparks(sx, 0.12, sz, -Math.sin(p.yaw), 0.35, -Math.cos(p.yaw), 2, 0xfff8dc, 9);
+          const dProx = Math.max(0, 1 - distToPlayer / 55);
+          if (dProx > maxRimGrind) maxRimGrind = dProx;
+        }
+
+        // Enemy Return Fire: red kinetic bursts + telegraphed 0.75s laser sightline blocked by buildings
+        p.fireTimer -= combatDt;
+        const laserMesh = enemyLaserRefs.current[i];
+        if (distToPlayer < 95 && distToPlayer > 14) {
+          const dxP = pos.x - p.x;
+          const dzP = pos.z - p.z;
+          const dP = Math.max(0.1, Math.hypot(dxP, dzP));
+          const losBlocked = raycastCityBuildings(layout, p.x, p.z, dxP / dP, dzP / dP, dP).hit;
+
+          if (p.telegraphActive) {
+            p.telegraphTimer -= combatDt;
+            if (laserMesh) {
+              if (losBlocked) {
+                laserMesh.visible = false;
+              } else {
+                laserMesh.visible = true;
+                _vA.set((p.x + pos.x) * 0.5, 1.05, (p.z + pos.z) * 0.5);
+                _vB.set(dxP / dP, 0, dzP / dP);
+                _qA.setFromUnitVectors(THREE.Object3D.DEFAULT_UP, _vB);
+                laserMesh.position.copy(_vA);
+                laserMesh.quaternion.copy(_qA);
+                laserMesh.scale.set(0.04, dP, 0.04);
+              }
+            }
+            if (p.telegraphTimer <= 0) {
+              p.telegraphActive = false;
+              if (laserMesh) laserMesh.visible = false;
+              if (!losBlocked) {
+                // Fire red kinetic burst toward player
+                const tr = tracersRef.current[tracerCursor.current];
+                tracerCursor.current = (tracerCursor.current + 1) % TRACER_POOL;
+                tr.active = true; tr.isEnemy = true;
+                tr.x = p.x; tr.y = 1.15; tr.z = p.z;
+                tr.vx = (dxP / dP) * 95;
+                tr.vy = 0;
+                tr.vz = (dzP / dP) * 95;
+                tr.life = 1.25;
+                audioEngine.playVulcanShot(true);
+              }
+            }
+          } else if (p.fireTimer <= 0 && !losBlocked) {
+            p.fireTimer = 2.6 + Math.random() * 1.4;
+            p.telegraphActive = true;
+            p.telegraphTimer = ENEMY_LASER_TELEGRAPH_S;
+            audioEngine.playEnemyTelegraph();
+          } else if (laserMesh) {
+            laserMesh.visible = false;
+          }
+        } else if (laserMesh) {
+          laserMesh.visible = false;
+          p.telegraphActive = false;
+        }
+      } else {
+        const em = enemyLaserRefs.current[i];
+        if (em) em.visible = false;
       }
 
       if (grp) {
         grp.visible = true;
-        grp.position.set(e.x, 0.04, e.z);
-        grp.rotation.set(0, e.yaw, 0);
+        grp.position.set(p.x, Math.max(-0.2, 0.04 + dropY), p.z);
+        grp.rotation.set(p.pitch, p.yaw, p.roll);
       }
-      if (teleMesh) {
-        if (e.telegraphTimer > 0) {
-          orientBeamMesh(teleMesh, e.x, 1.1, e.z, e.beamEndX, 1.1, e.beamEndZ, 0.09);
-        } else {
-          teleMesh.visible = false;
-        }
-      }
-      if (beamMesh) {
-        if (e.beamActiveTimer > 0) {
-          orientBeamMesh(beamMesh, e.x, 1.1, e.z, e.beamEndX, 1.1, e.beamEndZ, e.role === 'boss' ? 0.55 : 0.34);
-        } else {
-          beamMesh.visible = false;
-        }
+    }
+    audioEngine.updateRimGrind(maxRimGrind);
+
+    // Collect nearby magnetized Quantum Cores
+    if (fx) {
+      const picked = fx.collectCoresNear(pos.x, pos.z, dt);
+      if (picked > 0) {
+        audioEngine.playCorePickup();
+        sim.nitro = Math.min(1, sim.nitro + 0.35 * picked);
+        sim.shield = Math.min(sim.maxShield, sim.shield + 15 * picked);
+        pushCallout('QUANTUM CORE', 'cyan');
       }
     }
 
-    // ── Update Pooled Laser Bolts ──
-    const bMesh = boltsMeshRef.current;
-    if (bMesh) {
-      for (let i = 0; i < BOLT_POOL_SIZE; i++) {
-        const b = boltsRef.current[i];
-        if (!b.active) {
-          _vA.set(0, -120, 0);
-          _scale.setScalar(0.001);
-          _qA.identity();
-          _mat4.compose(_vA, _qA, _scale);
-          bMesh.setMatrixAt(i, _mat4);
-          continue;
+    // ── Hero 360-Degree Finger-Swipe Camera + Rapier Spring-Arm Raycast + Directional Trauma ──
+    const justEntered = lastPhaseRef.current === 'title' && store.phase === 'playing';
+    lastPhaseRef.current = store.phase;
+    const perspCam = camera as THREE.PerspectiveCamera;
+
+    if (!store.photoMode) {
+      if (store.phase === 'title') {
+        titleOrbitAngle.current += dt * 0.22;
+        const a = pYaw + 0.52 + Math.sin(titleOrbitAngle.current * 0.4) * 0.6;
+        const r = 7.4;
+        camera.position.set(pos.x + Math.sin(a) * r, pos.y + 2.05, pos.z + Math.cos(a) * r);
+        camera.lookAt(pos.x, pos.y + 0.85, pos.z);
+        perspCam.fov += (58 - perspCam.fov) * (1 - Math.exp(-4 * dt));
+      } else if (store.garageOpen) {
+        _vA.set(
+          pos.x + chassisFwd.x * 5.2 + chassisRight.x * 3.4,
+          pos.y + 1.9,
+          pos.z + chassisFwd.z * 5.2 + chassisRight.z * 3.4
+        );
+        camera.position.lerp(_vA, 1 - Math.exp(-6 * dt));
+        camera.lookAt(pos.x + chassisRight.x * 1.1, pos.y + 0.72, pos.z + chassisRight.z * 1.1);
+      } else {
+        const idleMs = performance.now() - liveCameraInput.lastSwipeMs;
+        if (!store.freeLook && !liveCameraInput.isSwiping && sim.speedKmh > 20 && idleMs > 2400) {
+          liveCameraInput.yawOffset *= Math.exp(-2.8 * dt);
+          liveCameraInput.pitchDeg += (14 - liveCameraInput.pitchDeg) * (1 - Math.exp(-2.2 * dt));
         }
-        b.life -= dt;
-        const nx = b.x + b.vx * dt;
-        const nz = b.z + b.vz * dt;
-        const colCheck = resolveCityCollision(layout, nx, nz, 0.4);
-        if (colCheck.collided || b.life <= 0) {
-          b.active = false;
-        } else {
-          b.x = nx; b.z = nz;
-          if (b.fromPlayer) {
-            for (let j = 0; j < MAX_ACTIVE_ENEMIES; j++) {
-              const e = slots[j];
-              if (!e.active) continue;
-              if (Math.hypot(e.x - b.x, e.z - b.z) < 2.6 * e.tier.scale) {
-                damageEnemy(e, b.dmg, sim, false);
-                sparkQueueRef.current.push({ x: b.x, y: b.y, z: b.z, intensity: 0.42 });
-                b.active = false;
-                break;
-              }
-            }
-          } else if (Math.hypot(pos.x - b.x, pos.z - b.z) < 2.35) {
-            damagePlayer(b.dmg, sim);
-            b.active = false;
+
+        const mode = store.cameraMode;
+        const baseDist = mode === 'far' ? 8.2 : mode === 'hood' ? -0.35 : 5.2;
+        const pitchRad = (liveCameraInput.pitchDeg * Math.PI) / 180;
+        const totalYaw = pYaw + Math.PI + liveCameraInput.yawOffset;
+
+        const armX = Math.sin(totalYaw) * Math.cos(pitchRad);
+        const armY = Math.sin(pitchRad);
+        const armZ = Math.cos(totalYaw) * Math.cos(pitchRad);
+
+        const pivotX = pos.x;
+        const pivotY = pos.y + 1.18;
+        const pivotZ = pos.z;
+
+        let effectiveDist = baseDist;
+        if (baseDist > 1.0) {
+          const armRay = new rapier.Ray({ x: pivotX, y: pivotY, z: pivotZ }, { x: armX, y: armY, z: armZ });
+          const armHit = world.castRay(armRay, baseDist + 0.4, true, undefined, undefined, undefined, body);
+          if (armHit && armHit.timeOfImpact < baseDist + 0.4) {
+            effectiveDist = Math.max(1.8, armHit.timeOfImpact - 0.55);
+          }
+          const bCheck = raycastCityBuildings(layout, pivotX, pivotZ, armX, armZ, effectiveDist);
+          if (bCheck.hit && bCheck.dist < effectiveDist) {
+            effectiveDist = Math.max(1.8, bCheck.dist - 0.6);
           }
         }
-        if (b.active) {
-          _vA.set(b.x, b.y, b.z);
-          _vB.set(b.vx, 0, b.vz).normalize();
-          _qA.setFromUnitVectors(THREE.Object3D.DEFAULT_UP, _vB);
-          _scale.set(0.22, 3.4, 0.22);
-          _mat4.compose(_vA, _qA, _scale);
-          bMesh.setMatrixAt(i, _mat4);
-        }
+
+        const shake = sim.cameraTrauma * sim.cameraTrauma * 0.36;
+        _vA.set(
+          pivotX + armX * effectiveDist + (Math.random() - 0.5) * shake + sim.traumaX,
+          Math.max(0.85, pivotY + armY * effectiveDist + (baseDist === 5.2 ? 0.6 : 0) + sim.traumaY),
+          pivotZ + armZ * effectiveDist
+        );
+        sim.traumaX *= Math.exp(-16 * dt);
+        sim.traumaY *= Math.exp(-16 * dt);
+
+        if (justEntered) camera.position.copy(_vA);
+        else camera.position.lerp(_vA, 1 - Math.exp(-12 * dt));
+
+        _vC.set(pivotX - armX * 26, pos.y + 1.05 + (pitchRad < 0.25 ? 0.5 : -armY * 8), pivotZ - armZ * 26);
+        camera.lookAt(_vC);
+
+        const targetFov = wantsBoost ? 76 : 64 + Math.min(6, (sim.speedKmh / 240) * 6);
+        perspCam.fov += (targetFov - perspCam.fov) * (1 - Math.exp(-6 * dt));
       }
-      bMesh.instanceMatrix.needsUpdate = true;
+      perspCam.updateProjectionMatrix();
     }
 
-    // ── Update Magnetized Quantum Upgrade Cores ──
-    const cMesh = coresMeshRef.current;
-    if (cMesh) {
-      const spin = performance.now() * 0.004;
-      for (let i = 0; i < CORE_POOL_SIZE; i++) {
-        const c = coresRef.current[i];
-        if (!c.active) {
-          _vA.set(0, -120, 0);
-          _scale.setScalar(0.001);
-          _qA.identity();
-          _mat4.compose(_vA, _qA, _scale);
-          cMesh.setMatrixAt(i, _mat4);
-          continue;
-        }
-        c.life -= dt;
-        const dx = pos.x - c.x;
-        const dz = pos.z - c.z;
-        const dist = Math.hypot(dx, dz);
-        if (dist < 28 && physicsActive) {
-          // Smooth magnetic pull into player car!
-          const pull = Math.min(1, dt * (8 + (28 - dist) * 0.6));
-          c.x += dx * pull;
-          c.z += dz * pull;
-        }
-        if (dist < 3.4 && physicsActive) {
-          c.active = false;
-          grantPlayerXp(c.xp, sim);
-          sim.hp = Math.min(sim.maxHp, sim.hp + c.heal);
-          audioEngine.playCorePickup();
-        } else if (c.life <= 0) {
-          c.active = false;
-        }
-        if (c.active) {
-          _vA.set(c.x, 1.15 + Math.sin(spin + i) * 0.35, c.z);
-          _qA.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, spin + i);
-          _scale.setScalar(0.85);
-          _mat4.compose(_vA, _qA, _scale);
-          cMesh.setMatrixAt(i, _mat4);
-        }
+    // ── Crosshair World Aim + 5-Deg Subtle Magnetic Cone + Roof Turret Tracking ──
+    _raycaster.setFromCamera(_ndc, camera);
+    _rayOrigin.copy(_raycaster.ray.origin);
+    _rayDir.copy(_raycaster.ray.direction).normalize();
+
+    let crosshairOnEnemy = false;
+    let assistedIdx = -1;
+    let bestCos = AIM_ASSIST_COS;
+    let softLockIdx = -1;
+    let softBestCos = MISSILE_SOFTLOCK_COS;
+
+    for (let i = 0; i < PATROL_COUNT; i++) {
+      const p = patrols[i];
+      if (p.respawnTimer > 0 || p.dyingTimer > 0) continue;
+      _vB.set(p.x - _rayOrigin.x, 0.9 - _rayOrigin.y, p.z - _rayOrigin.z);
+      const d = _vB.length();
+      if (d < 3 || d > 155) continue;
+      _vB.divideScalar(d);
+      const dot = _vB.dot(_rayDir);
+      if (dot > bestCos) {
+        bestCos = dot;
+        assistedIdx = i;
+        crosshairOnEnemy = true;
       }
-      cMesh.instanceMatrix.needsUpdate = true;
+      if (dot > softBestCos) {
+        softBestCos = dot;
+        softLockIdx = i;
+      }
     }
 
-    // ── Update Pooled Explosions ──
-    const eMesh = explosionsMeshRef.current;
-    if (eMesh) {
-      for (let i = 0; i < EXP_POOL_SIZE; i++) {
-        const ex = explosionsRef.current[i];
-        if (!ex.active) {
-          _vA.set(0, -120, 0);
-          _scale.setScalar(0.001);
-          _qA.identity();
-          _mat4.compose(_vA, _qA, _scale);
-          eMesh.setMatrixAt(i, _mat4);
+    let aimBuildingId: string | null = null;
+    if (assistedIdx >= 0) {
+      const tgt = patrols[assistedIdx];
+      _targetWorld.set(tgt.x, 0.95, tgt.z);
+    } else {
+      const bHit = raycastCityBuildings(layout, _rayOrigin.x, _rayOrigin.z, _rayDir.x, _rayDir.z, 150);
+      if (bHit.hit) {
+        aimBuildingId = bHit.buildingId;
+        _targetWorld.copy(_rayOrigin).addScaledVector(_rayDir, bHit.dist);
+      } else {
+        _targetWorld.copy(_rayOrigin).addScaledVector(_rayDir, 130);
+      }
+      if (_targetWorld.y < 0.2) _targetWorld.y = 0.2;
+    }
+
+    const turretWorldX = pos.x - chassisFwd.x * 0.58;
+    const turretWorldY = pos.y + 1.24;
+    const turretWorldZ = pos.z - chassisFwd.z * 0.58;
+    _localTarget.set(_targetWorld.x - turretWorldX, _targetWorld.y - turretWorldY, _targetWorld.z - turretWorldZ);
+    _qInv.copy(_qA).invert();
+    _localTarget.applyQuaternion(_qInv);
+
+    const desiredTYaw = Math.atan2(_localTarget.x, _localTarget.z);
+    const horizDist = Math.max(0.1, Math.hypot(_localTarget.x, _localTarget.z));
+    const desiredTPitch = THREE.MathUtils.clamp(-Math.atan2(_localTarget.y, horizDist), -0.45, 0.25);
+    let dyaw = desiredTYaw - sim.turretYaw;
+    while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+    while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+    sim.turretYaw += dyaw * Math.min(1, dt * 16);
+    sim.turretPitch += (desiredTPitch - sim.turretPitch) * Math.min(1, dt * 16);
+    sim.muzzleFlash = Math.max(0, sim.muzzleFlash - dt * 12);
+
+    const activeWeapon = store.activeWeapon;
+    playerActiveWeaponRef.current = activeWeapon;
+    const wantsFire = liveTouchInput.fire || keys.has('KeyF') || (store.autoFire && crosshairOnEnemy);
+
+    // ── Cooldowns & Thermal Laser Overheat Gauge ──
+    sim.vulcanCd = Math.max(0, sim.vulcanCd - dt);
+    sim.missileCd = Math.max(0, sim.missileCd - dt);
+    sim.shockCd = Math.max(0, sim.shockCd - dt);
+    const thermalStep = stepThermalHeat(
+      sim.thermalHeat,
+      sim.thermalOverheated,
+      physicsActive && wantsFire && activeWeapon === 'laser',
+      dt
+    );
+    sim.thermalHeat = thermalStep.heat;
+    sim.thermalOverheated = thermalStep.overheated;
+
+    // Spin up twin Vulcan barrels while firing
+    if (physicsActive && wantsFire && activeWeapon === 'vulcan') {
+      sim.barrelSpin += dt * 38;
+    } else if (sim.barrelSpin > 0) {
+      sim.barrelSpin += dt * 2.5;
+    }
+
+    playerTurretYawRef.current = sim.turretYaw;
+    playerTurretPitchRef.current = sim.turretPitch;
+    playerMuzzleFlashRef.current = sim.muzzleFlash;
+    playerBarrelSpinRef.current = sim.barrelSpin;
+    playerMissilePodRef.current = activeWeapon === 'missile' ? 0.16 : 0;
+
+    // ── SLOT 1: VULCAN (14 rps, 1.2° spread, 40ms muzzle light, micro-recoil) ──
+    if (physicsActive && wantsFire && activeWeapon === 'vulcan' && sim.vulcanCd <= 0) {
+      sim.vulcanCd = VULCAN_FIRE_INTERVAL;
+      sim.muzzleFlash = 1.0;
+      sim.muzzleToggle = 1 - sim.muzzleToggle;
+      const side = sim.muzzleToggle === 0 ? 0.19 : -0.19;
+      const mx = turretWorldX + chassisRight.x * side + (_targetWorld.x - turretWorldX) * 0.02;
+      const my = turretWorldY;
+      const mz = turretWorldZ + chassisRight.z * side + (_targetWorld.z - turretWorldZ) * 0.02;
+
+      const dX = _targetWorld.x - mx;
+      const dY = _targetWorld.y - my;
+      const dZ = _targetWorld.z - mz;
+      const dLen = Math.max(0.1, Math.hypot(dX, dY, dZ));
+      const spreadRad = (VULCAN_SPREAD_DEG * Math.PI) / 180;
+      const tr = tracersRef.current[tracerCursor.current];
+      tracerCursor.current = (tracerCursor.current + 1) % TRACER_POOL;
+      tr.active = true; tr.isEnemy = false;
+      tr.x = mx; tr.y = my; tr.z = mz;
+      const spd = 175;
+      tr.vx = (dX / dLen + (Math.random() - 0.5) * spreadRad) * spd;
+      tr.vy = (dY / dLen + (Math.random() - 0.5) * spreadRad) * spd;
+      tr.vz = (dZ / dLen + (Math.random() - 0.5) * spreadRad) * spd;
+      tr.life = 1.05;
+
+      sim.traumaY += 0.025;
+      sim.cameraTrauma = Math.min(1, sim.cameraTrauma + 0.06);
+      fx?.triggerMuzzleFlashLight(mx, my, mz);
+      audioEngine.playVulcanShot(false);
+    }
+
+    // ── SLOT 2: MISSILE (0.85s salvo of 2 rockets, outward arc -> 7° soft-lock homing) ──
+    if (physicsActive && wantsFire && activeWeapon === 'missile' && sim.missileCd <= 0) {
+      sim.missileCd = MISSILE_RELOAD_SECONDS;
+      for (let s = 0; s < MISSILE_SALVO_COUNT; s++) {
+        const m = missilesRef.current[missileCursor.current];
+        missileCursor.current = (missileCursor.current + 1) % MISSILE_POOL;
+        const side = s === 0 ? 0.72 : -0.72;
+        m.active = true;
+        m.x = pos.x + chassisRight.x * side - chassisFwd.x * 1.4;
+        m.y = pos.y + 1.1;
+        m.z = pos.z + chassisRight.z * side - chassisFwd.z * 1.4;
+        m.vx = chassisRight.x * side * 14 + chassisFwd.x * 16;
+        m.vy = 9.5;
+        m.vz = chassisRight.z * side * 14 + chassisFwd.z * 16;
+        m.targetIdx = softLockIdx;
+        m.targetX = _targetWorld.x;
+        m.targetY = _targetWorld.y;
+        m.targetZ = _targetWorld.z;
+        m.age = 0;
+        m.life = 3.2;
+      }
+      sim.cameraTrauma = Math.min(1, sim.cameraTrauma + 0.22);
+      audioEngine.playMissileLaunch();
+    }
+
+    // ── SLOT 3: THERMAL LASER (continuous white-core beam, overheat, metal melt + tower fire) ──
+    const thermalActive = physicsActive && wantsFire && activeWeapon === 'laser' && thermalStep.canFire;
+    let thermalHitting = false;
+    if (thermalActive) {
+      // Find first hit: enemy car vs building wall
+      const hitPtX = _targetWorld.x;
+      const hitPtY = _targetWorld.y;
+      const hitPtZ = _targetWorld.z;
+      fx?.setThermalBeam(true, turretWorldX, turretWorldY, turretWorldZ, hitPtX, hitPtY, hitPtZ);
+
+      sim.thermalDmgAccum += dt;
+      if (assistedIdx >= 0) {
+        thermalHitting = true;
+        const tgt = patrols[assistedIdx];
+        fx?.spawnSparks(tgt.x, 1.0, tgt.z, 0, 0.7, 0, 3, 0xfff3c4, 11);
+        tgt.meltTargetRef.current.x = hitPtX;
+        tgt.meltTargetRef.current.y = Math.max(0.4, hitPtY);
+        tgt.meltTargetRef.current.z = hitPtZ;
+        tgt.meltTargetRef.current.intensity = Math.min(1.0, tgt.meltTargetRef.current.intensity + dt * 2.2);
+        if (sim.thermalDmgAccum >= 0.09) {
+          sim.thermalDmgAccum = 0;
+          applyEnemyHit(tgt, hitPtX, Math.max(0.5, hitPtY), hitPtZ, 11, 'thermal', _rayDir.x, _rayDir.z);
+        }
+      } else if (aimBuildingId) {
+        thermalHitting = true;
+        fx?.spawnSparks(hitPtX, hitPtY, hitPtZ, -_rayDir.x, 0.4, -_rayDir.z, 3, 0xfff3c4, 10);
+        if (sim.thermalDmgAccum >= 0.16) {
+          sim.thermalDmgAccum = 0;
+          fx?.damageBuilding(aimBuildingId, 'thermal', hitPtX, hitPtY, hitPtZ);
+        }
+      }
+      sim.cameraTrauma = Math.min(1, sim.cameraTrauma + dt * 0.18);
+    } else {
+      fx?.setThermalBeam(false, 0, 0, 0, 0, 0, 0);
+    }
+    audioEngine.updateThermalLaser(thermalActive, thermalHitting);
+
+    // ── SLOT 4: ELECTRIC SHOCK (0.55s cadence, jagged bolts, 16u environmental chain + blackout) ──
+    if (physicsActive && wantsFire && activeWeapon === 'shock' && sim.shockCd <= 0) {
+      sim.shockCd = SHOCK_FIRE_INTERVAL;
+      const hx = _targetWorld.x;
+      const hy = _targetWorld.y;
+      const hz = _targetWorld.z;
+      fx?.spawnLightningArc(turretWorldX, turretWorldY + 0.25, turretWorldZ, hx, hy, hz, 0.22);
+      audioEngine.playShockArc(false);
+      sim.cameraTrauma = Math.min(1, sim.cameraTrauma + 0.28);
+
+      let directHitId: number | null = null;
+      if (assistedIdx >= 0) {
+        const tgt = patrols[assistedIdx];
+        directHitId = tgt.id;
+        applyEnemyHit(tgt, tgt.x, 1.0, tgt.z, 26, 'shock', _rayDir.x, _rayDir.z);
+      } else if (aimBuildingId) {
+        fx?.damageBuilding(aimBuildingId, 'blackout', hx, hy, hz);
+        audioEngine.playBuildingBlackout();
+        pushCallout('BLACKOUT CHAIN', 'cyan');
+      } else {
+        // Wet road puddle electric splash
+        fx?.spawnSparks(hx, 0.15, hz, 0, 1, 0, 12, 0x7dd3fc, 10);
+      }
+
+      // Environmental chain-reaction: arc to up to 2 additional hostile cars within 16 units!
+      const chainIds = findShockChainTargets(
+        hx,
+        hz,
+        patrols.map((p) => ({ id: p.id, x: p.x, z: p.z, alive: p.respawnTimer <= 0 && p.dyingTimer <= 0 })),
+        directHitId,
+        SHOCK_CHAIN_RADIUS,
+        SHOCK_CHAIN_MAX_TARGETS
+      );
+      for (const cid of chainIds) {
+        const cp = patrols[cid];
+        if (!cp) continue;
+        fx?.spawnLightningArc(hx, Math.max(0.8, hy), hz, cp.x, 1.1, cp.z, 0.28);
+        audioEngine.playShockArc(true);
+        applyEnemyHit(cp, cp.x, 1.0, cp.z, 18, 'shock', 0, 0);
+      }
+      if (chainIds.length > 0 && directHitId !== null) {
+        pushCallout('BLACKOUT CHAIN', 'cyan');
+      }
+    }
+
+    // ── Update Vulcan & Enemy Kinetic Tracer Pool ──
+    const tMesh = tracersMeshRef.current;
+    if (tMesh) {
+      for (let i = 0; i < TRACER_POOL; i++) {
+        const tr = tracersRef.current[i];
+        if (!tr.active) {
+          _vA.set(0, -120, 0); _scale.setScalar(0.001); _qA.identity();
+          _mat4.compose(_vA, _qA, _scale); tMesh.setMatrixAt(i, _mat4);
           continue;
         }
-        ex.age += dt;
-        if (ex.age >= ex.maxAge) {
-          ex.active = false;
+        tr.life -= combatDt;
+        const nx = tr.x + tr.vx * combatDt;
+        const ny = tr.y + tr.vy * combatDt;
+        const nz = tr.z + tr.vz * combatDt;
+
+        // Building wall collision -> glass shard shatter burst + breach decal!
+        const bHit = raycastCityBuildings(
+          layout,
+          tr.x, tr.z,
+          tr.vx / Math.max(1, Math.hypot(tr.vx, tr.vz)),
+          tr.vz / Math.max(1, Math.hypot(tr.vx, tr.vz)),
+          Math.hypot(nx - tr.x, nz - tr.z) + 0.35
+        );
+        if (bHit.hit || ny <= 0.05 || tr.life <= 0) {
+          if (bHit.hit && !tr.isEnemy && bHit.buildingId) {
+            fx?.damageBuilding(bHit.buildingId, 'glass', nx, Math.max(1.5, ny), nz);
+            audioEngine.playGlassShatter();
+            if (Math.random() < 0.2) pushCallout('GLASS BREACH', 'white');
+          } else if (bHit.hit) {
+            fx?.spawnSparks(nx, Math.max(0.5, ny), nz, 0, 0.5, 0, 6, 0xff9d2e, 8);
+          }
+          tr.active = false;
           continue;
         }
-        const f = ex.age / ex.maxAge;
-        _vA.set(ex.x, ex.y + f * 2.2, ex.z);
-        _qA.identity();
-        _scale.setScalar(ex.radius * (0.35 + f * 1.1) * (1 - f * 0.35));
+
+        if (tr.isEnemy) {
+          if (Math.hypot(pos.x - nx, pos.z - nz) < 2.35 && Math.abs(ny - (pos.y + 0.6)) < 1.6) {
+            tr.active = false;
+            sim.cameraTrauma = Math.min(1, sim.cameraTrauma + 0.16);
+            fx?.spawnSparks(nx, ny, nz, 0, 0.7, 0, 7, 0xff3355, 8);
+            if (sim.shield > 0) sim.shield = Math.max(0, sim.shield - 6);
+            else sim.hp = Math.max(10, sim.hp - 5);
+            continue;
+          }
+        } else {
+          let hitCar = false;
+          for (let j = 0; j < PATROL_COUNT; j++) {
+            const p = patrols[j];
+            if (p.respawnTimer > 0 || p.dyingTimer > 0) continue;
+            if (Math.hypot(p.x - nx, p.z - nz) < 2.65 && Math.abs(ny - 0.85) < 1.65) {
+              hitCar = true;
+              fx?.spawnSparks(nx, ny, nz, 0, 0.7, 0, 7, 0xffb347, 10);
+              applyEnemyHit(p, nx, ny, nz, 12, 'kinetic', tr.vx / 175, tr.vz / 175);
+              break;
+            }
+          }
+          if (hitCar) { tr.active = false; continue; }
+        }
+
+        tr.x = nx; tr.y = ny; tr.z = nz;
+        _vA.set(tr.x, tr.y, tr.z);
+        _vB.set(tr.vx, tr.vy, tr.vz).normalize();
+        _qA.setFromUnitVectors(THREE.Object3D.DEFAULT_UP, _vB);
+        _scale.set(tr.isEnemy ? 0.11 : 0.085, tr.isEnemy ? 3.2 : 2.8, tr.isEnemy ? 0.11 : 0.085);
         _mat4.compose(_vA, _qA, _scale);
-        eMesh.setMatrixAt(i, _mat4);
+        tMesh.setMatrixAt(i, _mat4);
+        _vC.set(tr.isEnemy ? 2.5 : 2.2, tr.isEnemy ? 0.25 : 1.75, tr.isEnemy ? 0.35 : 0.55);
+        tMesh.setColorAt(i, new THREE.Color(_vC.x, _vC.y, _vC.z));
       }
-      eMesh.instanceMatrix.needsUpdate = true;
+      tMesh.instanceMatrix.needsUpdate = true;
+      if (tMesh.instanceColor) tMesh.instanceColor.needsUpdate = true;
     }
 
-    // Update car visual refs & velocity uniforms
-    carPosRef.current.x = pos.x;
-    carPosRef.current.y = pos.y;
-    carPosRef.current.z = pos.z;
+    // ── Update Homing Swarm Missiles + Fiery Detonations ──
+    const mMesh = missilesMeshRef.current;
+    if (mMesh) {
+      for (let i = 0; i < MISSILE_POOL; i++) {
+        const m = missilesRef.current[i];
+        if (!m.active) {
+          _vA.set(0, -120, 0); _scale.setScalar(0.001); _qA.identity();
+          _mat4.compose(_vA, _qA, _scale); mMesh.setMatrixAt(i, _mat4);
+          continue;
+        }
+        m.age += combatDt;
+        m.life -= combatDt;
+
+        // Track soft-locked enemy car cleanly after brief outward arc
+        if (m.targetIdx >= 0) {
+          const tp = patrols[m.targetIdx];
+          if (tp && tp.respawnTimer <= 0 && tp.dyingTimer <= 0) {
+            m.targetX = tp.x; m.targetY = 0.9; m.targetZ = tp.z;
+          }
+        }
+        if (m.age > 0.12) {
+          const dx = m.targetX - m.x;
+          const dy = m.targetY - m.y;
+          const dz = m.targetZ - m.z;
+          const len = Math.max(0.1, Math.hypot(dx, dy, dz));
+          const spd = 62;
+          const steer = Math.min(1, combatDt * 7.5);
+          m.vx += ((dx / len) * spd - m.vx) * steer;
+          m.vy += ((dy / len) * spd - m.vy) * steer;
+          m.vz += ((dz / len) * spd - m.vz) * steer;
+        }
+
+        const nx = m.x + m.vx * combatDt;
+        const ny = m.y + m.vy * combatDt;
+        const nz = m.z + m.vz * combatDt;
+        if (Math.random() < 0.72) {
+          fx?.spawnFireSmoke(m.x, m.y, m.z, 1, true);
+        }
+
+        const spdNow = Math.max(1, Math.hypot(m.vx, m.vz));
+        const bHit = raycastCityBuildings(layout, m.x, m.z, m.vx / spdNow, m.vz / spdNow, Math.hypot(nx - m.x, nz - m.z) + 0.6);
+        let hitCar = false;
+        for (let j = 0; j < PATROL_COUNT; j++) {
+          const p = patrols[j];
+          if (p.respawnTimer > 0 || p.dyingTimer > 0) continue;
+          if (Math.hypot(p.x - nx, p.z - nz) < 3.4) { hitCar = true; break; }
+        }
+
+        if (hitCar || bHit.hit || ny < 0.2 || m.life <= 0) {
+          m.active = false;
+          // Massive fiery shockwave sphere + 150ms orange flash + radial blast impulse + concrete debris!
+          fx?.spawnShockwave(nx, Math.max(0.8, ny), nz, 12.5);
+          fx?.spawnFireSmoke(nx, Math.max(0.8, ny), nz, 16, true);
+          fx?.spawnSparks(nx, Math.max(0.8, ny), nz, 0, 0.8, 0, 22, 0xffaa33, 14);
+          fx?.triggerExplosionFlash(nx, Math.max(0.8, ny), nz);
+          audioEngine.playExplosion(true);
+          sim.cameraTrauma = Math.min(1, sim.cameraTrauma + 0.72);
+          if (bHit.hit && bHit.buildingId) {
+            fx?.damageBuilding(bHit.buildingId, 'blast', nx, Math.max(2.0, ny), nz);
+          }
+          // Radial blast damage & car flipping across nearby enemies!
+          for (let j = 0; j < PATROL_COUNT; j++) {
+            const p = patrols[j];
+            if (p.respawnTimer > 0 || p.dyingTimer > 0) continue;
+            const d = Math.hypot(p.x - nx, p.z - nz);
+            if (d < 15) {
+              const bdx = (p.x - nx) / Math.max(0.5, d);
+              const bdz = (p.z - nz) / Math.max(0.5, d);
+              applyEnemyHit(p, p.x, 1.0, p.z, 82 * (1 - d / 18), 'blast', bdx, bdz);
+            }
+          }
+          continue;
+        }
+
+        m.x = nx; m.y = ny; m.z = nz;
+        _vA.set(m.x, m.y, m.z);
+        _vB.set(m.vx, m.vy, m.vz).normalize();
+        _qA.setFromUnitVectors(THREE.Object3D.DEFAULT_UP, _vB);
+        _scale.set(0.18, 0.85, 0.18);
+        _mat4.compose(_vA, _qA, _scale);
+        mMesh.setMatrixAt(i, _mat4);
+      }
+      mMesh.instanceMatrix.needsUpdate = true;
+    }
+
+    // Update vehicle visuals & uniforms
+    carPosRef.current.x = pos.x; carPosRef.current.y = pos.y; carPosRef.current.z = pos.z;
     playerWheelSpinRef.current = sim.wheelSpin;
     playerSteerRef.current = sim.steeringAngle;
     playerBrakingRef.current = brake > 0.08;
-    playerNitroRef.current = sim.nitroActive;
+    playerNitroRef.current = wantsBoost;
 
     const velU = getSharedVelocityUniforms();
     velU.uSpeed.value = sim.speedMs;
@@ -1566,66 +1775,20 @@ function CombatSimulationRig({
       sunLightRef.current.target.updateMatrixWorld();
     }
 
-    // ── Camera Framing (Dedicated _fwd/_up/_right — never overlaps garage or looks sideways!) ──
-    const justEntered = lastPhaseRef.current === 'title' && store.phase === 'playing';
-    lastPhaseRef.current = store.phase;
-    const perspCam = camera as THREE.PerspectiveCamera;
-
-    if (!store.photoMode) {
-      const shake = sim.cameraTrauma * sim.cameraTrauma * 0.45;
-      const sx = (Math.random() - 0.5) * shake;
-      const sy = (Math.random() - 0.5) * shake;
-
-      if (store.phase === 'title') {
-        titleOrbitAngle.current += dt * 0.24;
-        const a = pYaw + 0.55 + Math.sin(titleOrbitAngle.current * 0.4) * 0.65;
-        const r = 10.6;
-        camera.position.set(pos.x + Math.sin(a) * r, pos.y + 2.85, pos.z + Math.cos(a) * r);
-        camera.lookAt(pos.x, pos.y + 0.85, pos.z);
-        perspCam.fov += (54 - perspCam.fov) * (1 - Math.exp(-4 * dt));
-      } else if (store.garageOpen) {
-        _vA.set(
-          pos.x + chassisFwd.x * 5.8 + chassisRight.x * 3.8,
-          pos.y + 2.15,
-          pos.z + chassisFwd.z * 5.8 + chassisRight.z * 3.8
-        );
-        camera.position.lerp(_vA, 1 - Math.exp(-6 * dt));
-        camera.lookAt(pos.x + chassisRight.x * 1.4, pos.y + 0.72, pos.z + chassisRight.z * 1.4);
-      } else {
-        const mode = store.cameraMode;
-        const backDist = mode === 'far' ? 12.2 : mode === 'hood' ? -0.4 : 8.6;
-        const height = mode === 'far' ? 4.4 : mode === 'hood' ? 1.5 : 3.25;
-        _vA.set(
-          pos.x - chassisFwd.x * backDist + sx,
-          pos.y + height + sy,
-          pos.z - chassisFwd.z * backDist
-        );
-        if (justEntered) camera.position.copy(_vA);
-        else camera.position.lerp(_vA, 1 - Math.exp(-9.5 * dt));
-
-        _vC.set(pos.x + chassisFwd.x * 16, pos.y + 1.05, pos.z + chassisFwd.z * 16);
-        camera.lookAt(_vC);
-
-        const targetFov = 58 + (sim.speedKmh / 340) * 14 + (boostOn ? 8 : 0);
-        perspCam.fov += (targetFov - perspCam.fov) * (1 - Math.exp(-6 * dt));
-      }
-      perspCam.updateProjectionMatrix();
-    }
-
-    // Audio synth update
     audioEngine.update({
       rpm: sim.rpm,
       speedKmh: sim.speedKmh,
-      throttle: physicsActive ? Math.max(throttle, boostOn ? 1 : 0) : 0,
-      nitroActive: boostOn,
+      throttle: physicsActive ? throttle : 0,
+      nitroActive: wantsBoost,
       driftIntensity: handbrake && sim.speedMs > 6 ? 0.85 : 0,
       muted: store.audioMuted,
       active: store.phase === 'playing',
     });
 
-    // ── Throttled Telemetry & Screen-Space HUD Projection (<= 20 Hz, zero React re-renders!) ──
+    // Throttled telemetry, damage popups, tactical callout & diamond enemy projections (<= 25 Hz)
     telemetryAccum.current += dt;
-    if (telemetryAccum.current >= 0.05) {
+    if (telemetryAccum.current >= 0.04) {
+      const tDt = telemetryAccum.current;
       telemetryAccum.current = 0;
       const distInfo = getDistrictAt(pos.x, pos.z);
       const t = store.telemetry;
@@ -1637,72 +1800,77 @@ function CombatSimulationRig({
       t.maxHp = sim.maxHp;
       t.shield = sim.shield;
       t.maxShield = sim.maxShield;
-      t.playerLevel = sim.playerLevel;
-      t.playerXp = sim.playerXp;
-      t.playerXpNext = sim.playerXpNext;
-      t.worldLevel = sim.worldLevel;
       t.kills = sim.kills;
-      t.killStreak = sim.killStreak;
-      t.railCooldown = sim.railCooldown / sim.railMaxCd;
-      t.shieldBoostCooldown = sim.shieldBoostCooldown / sim.shieldBoostMaxCd;
-      t.shieldBoostActive = boostOn;
-      t.repairing = sim.repairing;
       t.districtName = distInfo.name;
       t.districtId = distInfo.id;
       t.playerX = pos.x;
       t.playerZ = pos.z;
       t.playerYaw = pYaw;
-      t.activeBoss = activeBoss;
-      t.defeated = sim.defeated;
+      t.crosshairOnEnemy = crosshairOnEnemy;
+      t.thermalHeat = sim.thermalHeat;
+      t.thermalOverheated = sim.thermalOverheated;
+      t.missileCooldown = Math.min(1, sim.missileCd / MISSILE_RELOAD_SECONDS);
+      t.shockCooldown = Math.min(1, sim.shockCd / SHOCK_FIRE_INTERVAL);
 
-      // Project enemies & locked reticle to screen coords (0..1)
+      if (t.tacticalCallout) {
+        t.tacticalCallout.remaining -= tDt;
+        if (t.tacticalCallout.remaining <= 0) t.tacticalCallout = null;
+      }
+
+      // Project fast-fading damage numbers
+      const outPopups = [];
+      for (let i = popupsRef.current.length - 1; i >= 0; i--) {
+        const dp = popupsRef.current[i];
+        dp.age += tDt;
+        dp.wy += tDt * 2.8;
+        if (dp.age >= dp.dur) { popupsRef.current.splice(i, 1); continue; }
+        _proj.set(dp.wx, dp.wy, dp.wz).project(camera);
+        if (_proj.z >= -1 && _proj.z <= 1) {
+          outPopups.push({
+            id: dp.id,
+            screenX: (_proj.x + 1) * 0.5,
+            screenY: (1 - _proj.y) * 0.5,
+            value: dp.value,
+            color: dp.color,
+            age: dp.age / dp.dur,
+            isCrit: dp.isCrit,
+          });
+        }
+      }
+      t.damagePopups = outPopups;
+
       const projected: ProjectedEnemyHud[] = [];
-      let lockedHud: ProjectedEnemyHud | null = null;
       const blips: RadarBlip[] = [];
-
-      for (let i = 0; i < MAX_ACTIVE_ENEMIES; i++) {
-        const e = slots[i];
-        if (!e.active) continue;
-        blips.push({ x: e.x, z: e.z, kind: e.role === 'boss' ? 'boss' : e.role === 'elite' ? 'elite' : 'minion' });
-        const dist = Math.hypot(e.x - pos.x, e.z - pos.z);
-        if (dist > 140) continue;
-        _proj.set(e.x, 2.55 * e.tier.scale, e.z).project(camera);
+      for (let i = 0; i < PATROL_COUNT; i++) {
+        const p = patrols[i];
+        if (p.respawnTimer > 0 || p.dyingTimer > 0) continue;
+        blips.push({ x: p.x, z: p.z, kind: 'minion' });
+        const dist = Math.hypot(p.x - pos.x, p.z - pos.z);
+        if (dist > 120) continue;
+        _proj.set(p.x, 2.2, p.z).project(camera);
         if (_proj.z >= -1 && _proj.z <= 1) {
           const sx = (_proj.x + 1) * 0.5;
           const sy = (1 - _proj.y) * 0.5;
-          if (sx >= -0.05 && sx <= 1.05 && sy >= -0.05 && sy <= 1.05) {
-            const hud: ProjectedEnemyHud = {
-              id: e.id,
+          if (sx >= 0.02 && sx <= 0.98 && sy >= 0.02 && sy <= 0.98) {
+            projected.push({
+              id: p.id,
               screenX: sx,
               screenY: sy,
-              hpFrac: Math.max(0, Math.min(1, e.hp / e.maxHp)),
-              shieldFrac: e.maxShield > 0 ? Math.max(0, Math.min(1, e.shield / e.maxShield)) : 0,
-              label: e.displayName,
-              isBoss: e.role === 'boss',
-              isLocked: i === lockedIdx,
+              hpFrac: Math.max(0, Math.min(1, p.hp / p.maxHp)),
+              shieldFrac: Math.max(0, Math.min(1, p.shield / p.maxShield)),
+              label: `LV.${p.level}`,
+              isBoss: false,
+              isLocked: i === assistedIdx || i === softLockIdx,
               distM: Math.round(dist),
-            };
-            projected.push(hud);
-            if (i === lockedIdx) lockedHud = hud;
+            });
           }
         }
       }
-
-      for (let i = 0; i < CORE_POOL_SIZE; i++) {
-        const c = coresRef.current[i];
-        if (c.active) blips.push({ x: c.x, z: c.z, kind: 'core' });
-      }
-      for (let i = 0; i < layout.repairPads.length; i++) {
-        const p = layout.repairPads[i];
-        blips.push({ x: p.x, z: p.z, kind: 'pad' });
-      }
-
       t.projectedEnemies = projected;
-      t.lockedEnemy = lockedHud;
       t.radarBlips = blips;
     }
 
-    // Perf telemetry sampler (post-render setTimeout prevents WebGPURenderer autoReset returning 0!)
+    // Perf telemetry sampler
     perfAccum.current += rawDt;
     perfFrames.current += 1;
     if (perfAccum.current >= 0.5) {
@@ -1718,15 +1886,15 @@ function CombatSimulationRig({
       }, 0);
     }
 
-    // Ensure atmospheric fog responds to weather mode
     if (scene.fog instanceof THREE.FogExp2) {
       scene.fog.color.set(atmo.fogColor);
       scene.fog.density = atmo.fogDensity;
     }
-    void activeCount;
+    void COAST_WATERLINE_X; void COAST_WATERLINE_Z;
   });
 
   const atmo = ATMOSPHERES[weather];
+  void MUTATION_TIERS;
 
   return (
     <>
@@ -1737,10 +1905,10 @@ function CombatSimulationRig({
         position={[36, 52, -28]}
       />
 
-      {/* Player Lamborghini on real Rapier WASM chassis (mass={1450} on CuboidCollider!) */}
+      {/* Player Hero Lamborghini with Rotating Vulcan Barrels, Missile Pods & Tesla Emitter */}
       <RigidBody
         ref={playerBodyRef}
-        position={[0, 0.95, 32]}
+        position={[0, 0.95, 18]}
         rotation={[0, Math.PI, 0]}
         colliders={false}
         linearDamping={0.28}
@@ -1757,70 +1925,67 @@ function CombatSimulationRig({
           modelAlign={modelAlign}
           carTemplate={carTemplate}
           isPlayer
-          playerLevel={playerLevel}
+          playerLevel={1}
           brakingRef={playerBrakingRef}
           nitroActiveRef={playerNitroRef}
           wheelSpinRef={playerWheelSpinRef}
           steeringAngleRef={playerSteerRef}
-          shieldActiveRef={playerShieldRef}
+          turretYawRef={playerTurretYawRef}
+          turretPitchRef={playerTurretPitchRef}
+          muzzleFlashRef={playerMuzzleFlashRef}
+          barrelSpinRef={playerBarrelSpinRef}
+          activeWeaponRef={playerActiveWeaponRef}
+          missilePodRef={playerMissilePodRef}
         />
       </RigidBody>
 
-      {/* Player Heavy Cobalt-White Charged Rail-Laser Beam */}
-      <mesh ref={railBeamMeshRef} visible={false} frustumCulled={false}>
-        <cylinderGeometry args={[1, 1, 1, 8]} />
-        <meshBasicNodeMaterial color="#dbeafe" transparent opacity={0.95} blending={THREE.AdditiveBlending} depthWrite={false} />
-      </mesh>
-
-      {/* Pooled MAX 8 Active Enemy Cars — EVERY single one clones & mutates car.glb! */}
-      {enemyRoster.map((slot, idx) => (
-        <group key={idx}>
-          <group
-            ref={(el) => { enemyGroupRefs.current[idx] = el; }}
-            visible={slot.active}
-          >
-            <VehicleRig
-              paint={paint}
-              aeroKit="stock"
-              rimFinish="stealth-black"
-              carTemplate={carTemplate}
-              isEnemy
-              isBoss={slot.role === 'boss'}
-              mutationTier={slot.tier}
-              wheelSpinRef={enemiesRef.current[idx].spinRef}
-              shieldActiveRef={enemiesRef.current[idx].shieldActiveRef}
-            />
-          </group>
-          {/* 0.75s Red Targeting Sightline Telegraph */}
-          <mesh ref={(el) => { enemyTelegraphRefs.current[idx] = el; }} visible={false} frustumCulled={false}>
-            <cylinderGeometry args={[1, 1, 1, 6]} />
-            <meshBasicNodeMaterial color="#ff2a44" transparent opacity={0.72} blending={THREE.AdditiveBlending} depthWrite={false} />
-          </mesh>
-          {/* Enemy Laser Beam */}
-          <mesh ref={(el) => { enemyBeamRefs.current[idx] = el; }} visible={false} frustumCulled={false}>
-            <cylinderGeometry args={[1, 1, 1, 8]} />
-            <meshBasicNodeMaterial color="#ff2a6d" transparent opacity={0.92} blending={THREE.AdditiveBlending} depthWrite={false} />
-          </mesh>
+      {/* 5 Active Evil Cloned Lamborghinis with Thermal Melt, Tire Burst & Electric Stun */}
+      {patrolsRef.current.map((p, idx) => (
+        <group
+          key={p.id}
+          ref={(el) => { patrolGroupRefs.current[idx] = el; }}
+        >
+          <VehicleRig
+            paint={paint}
+            aeroKit="stock"
+            rimFinish="stealth-black"
+            carTemplate={carTemplate}
+            isEnemy
+            mutationTier={idx % 3}
+            wheelSpinRef={p.spinRef}
+            burstTiresRef={p.burstTiresRef}
+            stunTimerRef={p.stunTimerRef}
+            meltTargetRef={p.meltTargetRef}
+          />
         </group>
       ))}
 
-      {/* Pooled Laser Bolts */}
-      <instancedMesh ref={boltsMeshRef} args={[undefined, undefined, BOLT_POOL_SIZE]} frustumCulled={false}>
+      {/* Telegraphed 0.75s Enemy Red Laser Sightlines */}
+      {Array.from({ length: ENEMY_LASER_MAX_COUNT }).map((_, idx) => (
+        <mesh
+          key={idx}
+          ref={(el) => { enemyLaserRefs.current[idx] = el; }}
+          visible={false}
+        >
+          <cylinderGeometry args={[1, 1, 1, 6]} />
+          <meshBasicNodeMaterial color="#ff1a35" transparent opacity={0.78} blending={THREE.AdditiveBlending} depthWrite={false} />
+        </mesh>
+      ))}
+
+      {/* Glowing Amber-White Vulcan & Crimson Enemy Tracers */}
+      <instancedMesh ref={tracersMeshRef} args={[undefined, undefined, TRACER_POOL]} frustumCulled={false}>
         <cylinderGeometry args={[1, 1, 1, 6]} />
-        <meshBasicNodeMaterial color="#00e5ff" blending={THREE.AdditiveBlending} depthWrite={false} />
+        <meshBasicNodeMaterial color="#fde047" blending={THREE.AdditiveBlending} depthWrite={false} />
       </instancedMesh>
 
-      {/* Pooled Magnetized Quantum Upgrade Cores */}
-      <instancedMesh ref={coresMeshRef} args={[undefined, undefined, CORE_POOL_SIZE]} frustumCulled={false}>
-        <octahedronGeometry args={[0.75, 0]} />
-        <meshStandardNodeMaterial color="#22d3ee" emissive="#00e5ff" emissiveIntensity={3.5} metalness={0.5} roughness={0.2} />
+      {/* Swarm Homing Rockets */}
+      <instancedMesh ref={missilesMeshRef} args={[undefined, undefined, MISSILE_POOL]} frustumCulled={false}>
+        <coneGeometry args={[1, 2.2, 6]} />
+        <meshBasicNodeMaterial color="#ffedd5" blending={THREE.AdditiveBlending} depthWrite={false} />
       </instancedMesh>
 
-      {/* Pooled Explosion Shockwaves */}
-      <instancedMesh ref={explosionsMeshRef} args={[undefined, undefined, EXP_POOL_SIZE]} frustumCulled={false}>
-        <sphereGeometry args={[1, 14, 12]} />
-        <meshBasicNodeMaterial color="#ff6b00" transparent opacity={0.72} blending={THREE.AdditiveBlending} depthWrite={false} />
-      </instancedMesh>
+      {/* Sprint 2 GPU-Budgeted Destruction FX, Lightning Bolts, Thermal Beam & 24-Body Rapier Debris */}
+      <DestructionFX apiRef={fxApiRef} />
 
       <CollisionSparksPool queueRef={sparkQueueRef} />
       <RainOverlay active={weather === 'rain'} anchorRef={carPosRef} />
@@ -1882,7 +2047,7 @@ function SoftwareGlPacer() {
         timerRef.current = window.setTimeout(poll, 16);
         return;
       } catch {
-        // fallback to cooldown timer
+        // fallback
       }
     }
     queueNext();
@@ -1914,31 +2079,72 @@ export function WorldScene() {
 
   const [frameloop, setFrameloop] = useState<'never' | 'always' | 'demand'>('never');
   const [carTemplate, setCarTemplate] = useState<MergedCarTemplate | null>(null);
+  const [roadTextures, setRoadTextures] = useState<{ color: THREE.Texture; normal: THREE.Texture }>(() => ({
+    color: getProceduralAsphaltColorMap(),
+    normal: getProceduralAsphaltNormalMap(),
+  }));
+
+  // 360-degree Finger-Swipe & Mouse-Drag Orbit Handler on open canvas
+  const dragPtrRef = useRef<{ id: number; x: number; y: number } | null>(null);
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const store = useGameStore.getState();
+    if (store.phase !== 'playing' || store.photoMode || store.garageOpen) return;
+    if (e.button === 0 && e.pointerType === 'mouse') {
+      // Allow desktop left-click drag to look AND click to fire manually
+      liveTouchInput.fire = true;
+    }
+    dragPtrRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    liveCameraInput.isSwiping = true;
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragPtrRef.current;
+    if (!d || d.id !== e.pointerId) return;
+    applyCameraSwipeDelta(e.clientX - d.x, e.clientY - d.y);
+    d.x = e.clientX;
+    d.y = e.clientY;
+  };
+  const handleCanvasPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse') liveTouchInput.fire = false;
+    if (dragPtrRef.current?.id === e.pointerId) {
+      dragPtrRef.current = null;
+      liveCameraInput.isSwiping = false;
+    }
+  };
 
   useEffect(() => {
     let active = true;
-    loadMergedCarTemplateOnce().then((carTpl) => {
+    Promise.all([loadMergedCarTemplateOnce(), loadRoadTexturesOnce(isSoftwareGl)]).then(([carTpl, roadRes]) => {
       if (!active) return;
       setCarTemplate(carTpl);
+      setRoadTextures({ color: roadRes.color, normal: roadRes.normal });
+      const parts: string[] = [];
+      if (carTpl.isFallback) parts.push('procedural chassis');
+      if (roadRes.fallback) parts.push('procedural asphalt');
       useGameStore.getState().setFallbackAssets(
-        carTpl.isFallback,
-        carTpl.isFallback ? 'Fallback active: procedural chassis' : ''
+        parts.length > 0,
+        parts.length ? `Fallback active: ${parts.join(' + ')}` : ''
       );
     });
     return () => {
       active = false;
     };
-  }, []);
-
-  void CITY_SIZE;
+  }, [isSoftwareGl]);
 
   return (
-    <div className="fixed inset-0 w-full h-full z-0" data-testid="world-canvas-container">
+    <div
+      className="fixed inset-0 w-full h-full z-0"
+      data-testid="world-canvas-container"
+      onPointerDown={handleCanvasPointerDown}
+      onPointerMove={handleCanvasPointerMove}
+      onPointerUp={handleCanvasPointerEnd}
+      onPointerCancel={handleCanvasPointerEnd}
+    >
       <Canvas
         shadows={!isSoftwareGl}
         dpr={isSoftwareGl ? 1 : [1, 1.5]}
         frameloop={frameloop}
-        camera={{ fov: 58, near: 0.25, far: 1850, position: [8, 3.2, 42] }}
+        camera={{ fov: 64, near: 0.25, far: 1850, position: [4, 2.5, 25] }}
         gl={(props) => {
           const renderer = new THREE.WebGPURenderer({
             canvas: props.canvas as HTMLCanvasElement,
@@ -1948,7 +2154,7 @@ export function WorldScene() {
             stencil: false,
           });
           renderer.toneMapping = THREE.ACESFilmicToneMapping;
-          renderer.toneMappingExposure = 1.18;
+          renderer.toneMappingExposure = 1.2;
           renderer.shadowMap.type = THREE.PCFShadowMap;
           renderer.init().then(() => {
             const backendObj = renderer.backend as { isWebGPUBackend?: boolean } | undefined;
@@ -1965,16 +2171,16 @@ export function WorldScene() {
         <color attach="background" args={[atmo.fogColor]} />
         <fogExp2 attach="fog" args={[atmo.fogColor, atmo.fogDensity]} />
 
-        <ambientLight intensity={0.22} />
+        <ambientLight intensity={0.24} />
         <hemisphereLight args={[atmo.hemiSky, atmo.hemiGround, atmo.hemiIntensity]} />
 
         <StudioEnvironment envIntensity={atmo.envIntensity} ready={frameloop !== 'never'} />
 
         <Suspense fallback={null}>
           <Physics gravity={[0, -9.81, 0]} timeStep={1 / 60}>
-            <CityWorld />
+            <CityWorld roadColorMap={roadTextures.color} roadNormalMap={roadTextures.normal} />
             {carTemplate && (
-              <CombatSimulationRig layout={layout} carTemplate={carTemplate} />
+              <SprintOneRig layout={layout} carTemplate={carTemplate} />
             )}
           </Physics>
         </Suspense>

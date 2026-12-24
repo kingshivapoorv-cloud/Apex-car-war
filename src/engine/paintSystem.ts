@@ -11,6 +11,7 @@ import {
   normalMap,
   normalWorld,
   normalize,
+  positionLocal,
   positionWorld,
   pow,
   reflect,
@@ -673,3 +674,58 @@ export function createChromeMaterial(): THREE.MeshStandardNodeMaterial {
   mat.envMapIntensity = 2.2;
   return mat;
 }
+
+export interface EnemyMeltMaterialHandle {
+  material: THREE.MeshStandardNodeMaterial;
+  uMeltPoint: { value: THREE.Vector3 };
+  uMeltIntensity: { value: number };
+  uScorchMix: { value: number };
+}
+
+// Section 2.3: TSL Thermal Metal Melting on struck Lamborghini body panels:
+// White-hot core -> orange magma -> blackened slag + downward Y-axis vertex droop & ripple sag.
+export function createEnemyMeltNodeMaterial(
+  baseHex: string,
+  metalness: number,
+  roughness: number
+): EnemyMeltMaterialHandle {
+  const uMeltPoint = uniform(new THREE.Vector3(0, -100, 0));
+  const uMeltIntensity = uniform(0);
+  const uScorchMix = uniform(0);
+
+  const mat = new THREE.MeshStandardNodeMaterial();
+  mat.color.set(baseHex);
+  mat.metalness = metalness;
+  mat.roughness = roughness;
+  mat.envMapIntensity = 1.65;
+
+  const distToHit = positionWorld.sub(uMeltPoint).length();
+  const heatMask = smoothstep(float(1.65), float(0.08), distToHit).mul(uMeltIntensity);
+  const slagMask = smoothstep(float(2.2), float(0.25), distToHit).mul(uScorchMix);
+
+  // Subtle noise-rippled sagging droop on melted panel vertices (localized around hit point)
+  const ripple = sin(positionWorld.x.mul(18.0).add(time.mul(6.0)))
+    .mul(sin(positionWorld.z.mul(16.0).sub(time.mul(4.5))))
+    .mul(0.055);
+  const droopAmount = heatMask.mul(0.28).add(heatMask.mul(ripple));
+  mat.positionNode = positionLocal.sub(vec3(float(0.0), droopAmount, float(0.0)));
+
+  mat.emissiveNode = Fn(() => {
+    const slagCol = vec3(0.04, 0.03, 0.03);
+    const orangeMagma = vec3(2.2, 0.52, 0.06);
+    const whiteHot = vec3(3.8, 3.0, 1.9);
+    const hotGrad = mix(orangeMagma, whiteHot, smoothstep(float(0.35), float(0.92), heatMask));
+    return mix(slagCol, hotGrad, clamp(heatMask.mul(1.25), 0.0, 1.0)).mul(
+      clamp(heatMask.add(slagMask.mul(0.18)), 0.0, 1.0)
+    );
+  })();
+
+  mat.colorNode = Fn(() => {
+    const baseCol = color(baseHex);
+    const charred = vec3(0.06, 0.05, 0.05);
+    return mix(baseCol, charred, clamp(slagMask.mul(0.88).add(heatMask.mul(0.45)), 0.0, 0.94));
+  })();
+
+  return { material: mat, uMeltPoint, uMeltIntensity, uScorchMix };
+}
+

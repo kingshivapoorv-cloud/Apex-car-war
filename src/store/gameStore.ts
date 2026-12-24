@@ -5,6 +5,8 @@ export type GamePhase = 'title' | 'playing' | 'paused';
 export type CameraMode = 'chase' | 'far' | 'hood' | 'orbit';
 export type WeatherMode = 'midnight' | 'sunset' | 'overcast' | 'rain';
 export type ControlLayout = 'buttons' | 'slider';
+export type ControlMode = 'joystick' | 'pads';
+export type WeaponSlotId = 'vulcan' | 'missile' | 'laser' | 'shock';
 export type AeroKitId = 'stock' | 'gt-track' | 'midnight-street' | 'hyper-aero' | 'interceptor';
 export type RimFinishId = 'satin-bronze' | 'machined-silver' | 'stealth-black' | 'titanium-grey';
 export type GpuBackendLabel = 'INITIALIZING' | 'WEBGPU' | 'WEBGL2 FALLBACK';
@@ -64,6 +66,23 @@ export interface RadarBlip {
   kind: 'minion' | 'elite' | 'boss' | 'core' | 'pad';
 }
 
+export interface DamagePopupHud {
+  id: number;
+  screenX: number; // 0..1
+  screenY: number; // 0..1
+  value: number;
+  color: string;
+  age: number; // 0..1 normalized lifetime
+  isCrit: boolean;
+}
+
+export interface TacticalCalloutHud {
+  id: number;
+  text: string;
+  tone: 'cyan' | 'amber' | 'red' | 'white';
+  remaining: number;
+}
+
 export interface TelemetrySnapshot {
   speedKmh: number;
   rpm: number;
@@ -89,6 +108,16 @@ export interface TelemetrySnapshot {
   shieldBoostActive: boolean;
   repairing: boolean;
 
+  // Sprint 2 weapon & combat juice telemetry
+  thermalHeat: number; // 0..1
+  thermalOverheated: boolean;
+  missileCooldown: number; // 0..1 (0 = ready)
+  shockCooldown: number; // 0..1 (0 = ready)
+  hitMarkerSeq: number;
+  hitMarkerCrit: boolean;
+  damagePopups: DamagePopupHud[];
+  tacticalCallout: TacticalCalloutHud | null;
+
   districtName: string;
   districtId: 'nexus' | 'shinjuku' | 'foundry' | 'coast';
   playerX: number;
@@ -105,6 +134,7 @@ export interface TelemetrySnapshot {
   projectedEnemies: ProjectedEnemyHud[];
   radarBlips: RadarBlip[];
   rivals: Array<{ x: number; z: number; yaw: number; isInterceptor: boolean }>;
+  crosshairOnEnemy: boolean;
   defeated: boolean;
 }
 
@@ -121,6 +151,9 @@ export interface GameStore {
   cameraMode: CameraMode;
   weather: WeatherMode;
   controlLayout: ControlLayout;
+  controlMode: ControlMode;
+  activeWeapon: WeaponSlotId;
+  freeLook: boolean;
   garageOpen: boolean;
   photoMode: boolean;
   audioMuted: boolean;
@@ -150,6 +183,7 @@ export interface GameStore {
   alertStripe: AlertStripe | null;
   resetSignal: number;
   threatJumpSignal: number;
+  camResetSignal: number;
   telemetry: TelemetrySnapshot;
 
   setPhase: (phase: GamePhase) => void;
@@ -160,6 +194,10 @@ export interface GameStore {
   cycleWeather: () => void;
   setWeather: (weather: WeatherMode) => void;
   setControlLayout: (layout: ControlLayout) => void;
+  setControlMode: (mode: ControlMode) => void;
+  setActiveWeapon: (weapon: WeaponSlotId) => void;
+  toggleFreeLook: () => void;
+  triggerCamReset: () => void;
   setGarageOpen: (open: boolean) => void;
   setPhotoMode: (open: boolean) => void;
   toggleAudioMuted: () => void;
@@ -227,6 +265,15 @@ export const INITIAL_TELEMETRY: TelemetrySnapshot = {
   shieldBoostActive: false,
   repairing: false,
 
+  thermalHeat: 0,
+  thermalOverheated: false,
+  missileCooldown: 0,
+  shockCooldown: 0,
+  hitMarkerSeq: 0,
+  hitMarkerCrit: false,
+  damagePopups: [],
+  tacticalCallout: null,
+
   districtName: 'Nexus Core Plaza',
   districtId: 'nexus',
   playerX: 0,
@@ -243,6 +290,7 @@ export const INITIAL_TELEMETRY: TelemetrySnapshot = {
   projectedEnemies: [],
   radarBlips: [],
   rivals: [],
+  crosshairOnEnemy: false,
   defeated: false,
 };
 
@@ -261,10 +309,13 @@ export const useGameStore = create<GameStore>((set, get) => ({
   cameraMode: 'chase',
   weather: 'midnight',
   controlLayout: 'buttons',
+  controlMode: 'joystick',
+  activeWeapon: 'vulcan',
+  freeLook: false,
   garageOpen: false,
   photoMode: false,
   audioMuted: false,
-  autoFire: true,
+  autoFire: false,
   portraitDismissed: false,
   fallbackAssetsActive: false,
   fallbackAssetLabel: 'Procedural assets active',
@@ -295,6 +346,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   alertStripe: null,
   resetSignal: 0,
   threatJumpSignal: 0,
+  camResetSignal: 0,
   telemetry: { ...INITIAL_TELEMETRY, worldLevel: initialThreat, playerLevel: initialThreat },
 
   setPhase: (phase) => {
@@ -334,6 +386,10 @@ export const useGameStore = create<GameStore>((set, get) => ({
   },
   setWeather: (weather) => set({ weather }),
   setControlLayout: (controlLayout) => set({ controlLayout }),
+  setControlMode: (controlMode) => set({ controlMode }),
+  setActiveWeapon: (activeWeapon) => set({ activeWeapon }),
+  toggleFreeLook: () => set((s) => ({ freeLook: !s.freeLook })),
+  triggerCamReset: () => set((s) => ({ camResetSignal: s.camResetSignal + 1 })),
   setGarageOpen: (open) => set({ garageOpen: open, photoMode: open ? false : get().photoMode }),
   setPhotoMode: (open) => set({ photoMode: open, garageOpen: open ? false : get().garageOpen }),
   toggleAudioMuted: () => set({ audioMuted: !get().audioMuted }),

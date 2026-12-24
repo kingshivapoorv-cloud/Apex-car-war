@@ -9,12 +9,14 @@ import {
   createCarbonFiberMaterial,
   createCarPaintNodeMaterial,
   createChromeMaterial,
+  createEnemyMeltNodeMaterial,
   createSmokedGlassMaterial,
   createTrimCarbonMaterial,
   getContactShadowTexture,
   getHeadlightConeTexture,
   getUnderglowTexture,
   RIM_FINISHES,
+  type EnemyMeltMaterialHandle,
 } from '../engine/paintSystem';
 import { getPlayerEvolution, MUTATION_TIERS } from '../engine/combatSystem';
 
@@ -26,16 +28,39 @@ export const CAR_GLB_URL =
 export type MaterialCategory = 'BodyPaint' | 'DarkGlass' | 'TrimCarbon' | 'EmissiveLights';
 
 export interface MergedWheelTemplate {
-  geometry: THREE.BufferGeometry;
+  label: 'FL' | 'FR' | 'RL' | 'RR';
+  tireGeometry: THREE.BufferGeometry | null;
+  caliperGeometry: THREE.BufferGeometry | null;
   center: THREE.Vector3;
   isFront: boolean;
   isLeft: boolean;
+  tireCount: number;
+  caliperCount: number;
 }
+
+export type SubMeshZone =
+  | 'FrontBumper'
+  | 'Hood'
+  | 'LeftDoor'
+  | 'RightDoor'
+  | 'RearDeck'
+  | 'Roof'
+  | 'Wheels';
+
+export interface SubMeshClusterEntry {
+  name: string;
+  center: [number, number, number];
+  size: [number, number, number];
+  materialName: string;
+}
+
+export type SubMeshClusterMap = Record<SubMeshZone, SubMeshClusterEntry[]>;
 
 export interface MergedCarTemplate {
   categories: Record<MaterialCategory, THREE.BufferGeometry | null>;
   wheels: MergedWheelTemplate[]; // max 4 merged wheel groups
   fastWheelGeo: THREE.BufferGeometry; // low-tri matching cylinder for non-boss minion pools
+  clusterMap: SubMeshClusterMap; // pre-indexed for Sprint 2 physical part destruction
   isFallback: boolean;
 }
 
@@ -136,7 +161,6 @@ function isHiddenInteriorOrEngineMesh(mesh: THREE.Mesh): boolean {
     matName.startsWith('int_metal') ||
     matName.startsWith('engine_') ||
     matName === 'intake' ||
-    matName.startsWith('disc_') ||
     matName === 'grid' ||
     matName === 'gird_2' ||
     matName.startsWith('logo')
@@ -218,6 +242,7 @@ function disposeGltfResources(root: THREE.Object3D) {
 }
 
 function buildMergedTemplateFromGltf(root: THREE.Group): MergedCarTemplate {
+  root.updateMatrixWorld(true);
   const box = new THREE.Box3().setFromObject(root);
   const size = new THREE.Vector3();
   box.getSize(size);
@@ -234,41 +259,149 @@ function buildMergedTemplateFromGltf(root: THREE.Group): MergedCarTemplate {
   root.position.y -= scaledBox.min.y;
   root.updateMatrixWorld(true);
 
+  // Inverse root matrix so every cloned geometry is baked into exact normalized car-local space
+  const invRootMat = root.matrixWorld.clone().invert();
+
   const meshes: THREE.Mesh[] = [];
   root.traverse((obj) => {
     if ((obj as THREE.Mesh).isMesh) meshes.push(obj as THREE.Mesh);
   });
 
+  const NON_WHEEL_EXCLUDE_RE =
+    /(steering|steer|interior|int_|cabin|dash|seat|mirror|lamp|light|frame|fender|bumper|glass|window|door|hood|roof|logo|intake|exhaust|engine)/i;
+  const WHEEL_NAME_RE =
+    /(^|[^a-z])(wheel|tire|tyre|rim|alloy|caliper|brake|disc|rotor|hub|front_l|front_r|rear_l|rear_r|fl|fr|rl|rr)([^a-z]|$)/i;
+  const WHEEL_MAT_RE = /(tire|tyre|rim|wheel_black|caliper|brake|disc|rotor|alloy)/i;
+  const CALIPER_RE = /(caliper|brake)/i;
+  const SPIN_DISC_RE = /(disc|rotor)/i;
+
+  interface ExtractedLocalMesh {
+    mesh: THREE.Mesh;
+    geom: THREE.BufferGeometry;
+    cx: number;
+    cy: number;
+    cz: number;
+    sx: number;
+    sy: number;
+    sz: number;
+    isCaliper: boolean;
+    matName: string;
+  }
+
+  const bucketLabels: Array<'FL' | 'FR' | 'RL' | 'RR'> = ['FL', 'FR', 'RL', 'RR'];
+  const tireBuckets: ExtractedLocalMesh[][] = [[], [], [], []];
+  const caliperBuckets: ExtractedLocalMesh[][] = [[], [], [], []];
   const wheelMeshes = new Set<THREE.Mesh>();
-  const buckets: THREE.Mesh[][] = [[], [], [], []];
+
+  const clusterMap: SubMeshClusterMap = {
+    FrontBumper: [],
+    Hood: [],
+    LeftDoor: [],
+    RightDoor: [],
+    RearDeck: [],
+    Roof: [],
+    Wheels: [],
+  };
 
   for (const m of meshes) {
     if (isHiddenInteriorOrEngineMesh(m)) continue;
-    const name = (m.name || '').toLowerCase();
+
+    const name = m.name || '';
+    const parentName = m.parent?.name || '';
     const mat = Array.isArray(m.material) ? m.material[0] : m.material;
     const matName = (mat?.name || '').toLowerCase();
-    const isWheelNamed =
-      /\b(wheel|tire|tyre|rim|caliper|fl|fr|rl|rr)\b/.test(name) ||
-      /(tire|tyre|rim|wheel_black|caliper)/.test(matName);
+    const combinedLabel = `${name} ${parentName} ${matName}`;
 
-    const wBox = new THREE.Box3().setFromObject(m);
-    const wCenter = new THREE.Vector3();
-    const wSize = new THREE.Vector3();
-    wBox.getCenter(wCenter);
-    wBox.getSize(wSize);
+    // Transform geometry into exact normalized car-local coordinates before classification
+    const localMat = invRootMat.clone().multiply(m.matrixWorld);
+    const localGeom = normalizeGeoForMerge(m.geometry, localMat);
+    localGeom.computeBoundingBox();
+    const lBox = localGeom.boundingBox!;
+    const lCenter = new THREE.Vector3();
+    const lSize = new THREE.Vector3();
+    lBox.getCenter(lCenter);
+    lBox.getSize(lSize);
+    const { x: cx, y: cy, z: cz } = lCenter;
+    const { x: sx, y: sy, z: sz } = lSize;
+    const maxDim = Math.max(sx, sy, sz);
 
-    const isCornerWheel =
-      wCenter.y < 0.56 &&
-      Math.abs(wCenter.x) > 0.58 &&
-      Math.abs(wCenter.z) > 0.72 &&
-      Math.max(wSize.x, wSize.y, wSize.z) < 1.15;
+    const excluded = NON_WHEEL_EXCLUDE_RE.test(combinedLabel);
+    const inWheelWellZone =
+      cy < 0.72 &&
+      Math.abs(cx) > 0.55 &&
+      Math.abs(cz) > 0.85 &&
+      Math.abs(cz) < 1.85;
 
-    if (isWheelNamed || isCornerWheel) {
+    const nameMatched =
+      !excluded &&
+      inWheelWellZone &&
+      (WHEEL_NAME_RE.test(name) || WHEEL_NAME_RE.test(parentName) || WHEEL_MAT_RE.test(matName)) &&
+      maxDim < 1.05;
+
+    const spatialMatched =
+      !excluded &&
+      inWheelWellZone &&
+      sx < 0.65 &&
+      sy < 0.95 &&
+      sz < 0.95;
+
+    const entry: SubMeshClusterEntry = {
+      name: name || 'part',
+      center: [cx, cy, cz],
+      size: [sx, sy, sz],
+      materialName: mat?.name || '',
+    };
+
+    if (nameMatched || spatialMatched) {
       wheelMeshes.add(m);
-      const isFront = wCenter.z >= 0;
-      const isLeft = wCenter.x >= 0;
+      clusterMap.Wheels.push(entry);
+
+      const isFront = cz >= 0;
+      const isLeft = cx >= 0;
       const idx = (isFront ? 0 : 2) + (isLeft ? 0 : 1);
-      buckets[idx].push(m);
+
+      const isCaliper = CALIPER_RE.test(combinedLabel) && !SPIN_DISC_RE.test(combinedLabel);
+
+      const record: ExtractedLocalMesh = {
+        mesh: m,
+        geom: localGeom,
+        cx,
+        cy,
+        cz,
+        sx,
+        sy,
+        sz,
+        isCaliper,
+        matName,
+      };
+      if (isCaliper) {
+        caliperBuckets[idx].push(record);
+      } else {
+        tireBuckets[idx].push(record);
+      }
+      continue;
+    }
+
+    // Drop stray non-wheel disc_ parts from static body merge
+    if (matName.startsWith('disc_')) {
+      localGeom.dispose();
+      continue;
+    }
+
+    localGeom.dispose();
+
+    if (cz > 1.55) {
+      clusterMap.FrontBumper.push(entry);
+    } else if (cz > 0.45 && cy < 0.92) {
+      clusterMap.Hood.push(entry);
+    } else if (cz < -0.75) {
+      clusterMap.RearDeck.push(entry);
+    } else if (cy > 0.88) {
+      clusterMap.Roof.push(entry);
+    } else if (cx >= 0) {
+      clusterMap.LeftDoor.push(entry);
+    } else {
+      clusterMap.RightDoor.push(entry);
     }
   }
 
@@ -281,8 +414,12 @@ function buildMergedTemplateFromGltf(root: THREE.Group): MergedCarTemplate {
 
   for (const m of meshes) {
     if (wheelMeshes.has(m) || isHiddenInteriorOrEngineMesh(m)) continue;
+    const mat = Array.isArray(m.material) ? m.material[0] : m.material;
+    const matName = (mat?.name || '').toLowerCase();
+    if (matName.startsWith('disc_')) continue;
     const cat = classifyMeshCategory(m);
-    catLists[cat].push(normalizeGeoForMerge(m.geometry, m.matrixWorld));
+    const localMat = invRootMat.clone().multiply(m.matrixWorld);
+    catLists[cat].push(normalizeGeoForMerge(m.geometry, localMat));
   }
 
   if (catLists.BodyPaint.length === 0 && catLists.TrimCarbon.length > 0) {
@@ -297,28 +434,86 @@ function buildMergedTemplateFromGltf(root: THREE.Group): MergedCarTemplate {
     catLists.BodyPaint.push(catLists.TrimCarbon.splice(bestIdx, 1)[0]);
   }
 
-  const mergedWheels: MergedWheelTemplate[] = [];
-  buckets.forEach((list, idx) => {
-    if (list.length === 0) return;
-    const combinedBox = new THREE.Box3();
-    list.forEach((m) => combinedBox.expandByObject(m));
-    const wCenter = new THREE.Vector3();
-    combinedBox.getCenter(wCenter);
-    const invCenter = new THREE.Matrix4().makeTranslation(-wCenter.x, -wCenter.y, -wCenter.z);
-    const geos = list.map((m) => {
-      const relMat = new THREE.Matrix4().multiplyMatrices(invCenter, m.matrixWorld);
-      return normalizeGeoForMerge(m.geometry, relMat);
-    });
-    const merged = safeMergeList(geos);
-    if (merged) {
-      mergedWheels.push({
-        geometry: merged,
-        center: wCenter,
-        isFront: idx < 2,
-        isLeft: idx % 2 === 0,
-      });
+  // Mathematical recentering per corner bucket (prioritizing tire/rim meshes for exact hub center)
+  const mergedWheelMap: Array<MergedWheelTemplate | null> = [null, null, null, null];
+  for (let idx = 0; idx < 4; idx++) {
+    const tList = tireBuckets[idx];
+    const cList = caliperBuckets[idx];
+    if (tList.length === 0 && cList.length === 0) continue;
+
+    const hubSource = tList.length > 0 ? tList : cList;
+    const hubBox = new THREE.Box3();
+    for (const item of hubSource) {
+      item.geom.computeBoundingBox();
+      if (item.geom.boundingBox) hubBox.union(item.geom.boundingBox);
     }
-  });
+    const wCenter = new THREE.Vector3();
+    hubBox.getCenter(wCenter);
+
+    const recenteredTires = tList.map((item) => {
+      item.geom.translate(-wCenter.x, -wCenter.y, -wCenter.z);
+      return item.geom;
+    });
+    const recenteredCalipers = cList.map((item) => {
+      item.geom.translate(-wCenter.x, -wCenter.y, -wCenter.z);
+      return item.geom;
+    });
+
+    mergedWheelMap[idx] = {
+      label: bucketLabels[idx],
+      tireGeometry: safeMergeList(recenteredTires),
+      caliperGeometry: safeMergeList(recenteredCalipers),
+      center: wCenter,
+      isFront: idx < 2,
+      isLeft: idx % 2 === 0,
+      tireCount: tList.length,
+      caliperCount: cList.length,
+    };
+  }
+
+  // Fail-safe: if either front bucket (FL=0, FR=1) found 0 meshes, mirror detected rear wheel to front X/Z
+  const mirrorWheelToFront = (frontIdx: 0 | 1, rearIdx: 2 | 3) => {
+    if (mergedWheelMap[frontIdx]) return;
+    const donor = mergedWheelMap[rearIdx] ?? mergedWheelMap[rearIdx === 2 ? 3 : 2];
+    if (!donor) return;
+    const isLeft = frontIdx === 0;
+    const mirroredX = isLeft ? Math.abs(donor.center.x) : -Math.abs(donor.center.x);
+    const mirroredZ = Math.abs(donor.center.z);
+    mergedWheelMap[frontIdx] = {
+      label: bucketLabels[frontIdx],
+      tireGeometry: donor.tireGeometry ? donor.tireGeometry.clone() : null,
+      caliperGeometry: donor.caliperGeometry ? donor.caliperGeometry.clone() : null,
+      center: new THREE.Vector3(mirroredX, donor.center.y, mirroredZ),
+      isFront: true,
+      isLeft,
+      tireCount: donor.tireCount,
+      caliperCount: donor.caliperCount,
+    };
+    console.warn(
+      `[ApexWheelRig] Fail-safe mirrored ${donor.label} geometry to missing ${bucketLabels[frontIdx]} at (${mirroredX.toFixed(3)}, ${donor.center.y.toFixed(3)}, ${mirroredZ.toFixed(3)})`
+    );
+  };
+  mirrorWheelToFront(0, 2);
+  mirrorWheelToFront(1, 3);
+
+  const mergedWheels: MergedWheelTemplate[] = mergedWheelMap.filter(
+    (w): w is MergedWheelTemplate => w !== null
+  );
+
+  // One-time verification log of the 4 wheel bucket counts & hub centers
+  console.info(
+    '[ApexWheelRig] Extracted car.glb wheels:',
+    mergedWheels.map((w) => ({
+      bucket: w.label,
+      tireMeshes: w.tireCount,
+      caliperMeshes: w.caliperCount,
+      hub: [
+        Number(w.center.x.toFixed(3)),
+        Number(w.center.y.toFixed(3)),
+        Number(w.center.z.toFixed(3)),
+      ],
+    }))
+  );
 
   disposeGltfResources(root);
 
@@ -331,6 +526,7 @@ function buildMergedTemplateFromGltf(root: THREE.Group): MergedCarTemplate {
     },
     wheels: mergedWheels,
     fastWheelGeo: buildFastWheelGeometry(0.35, 0.28),
+    clusterMap,
     isFallback: false,
   };
 }
@@ -413,12 +609,19 @@ export function buildProceduralMergedTemplate(): MergedCarTemplate {
       EmissiveLights: safeMergeList(hlParts),
     },
     wheels: wheelDefs.map(([x, y, z, isFront, isLeft]) => ({
-      geometry: fastWheel,
+      label: isFront ? (isLeft ? 'FL' : 'FR') : (isLeft ? 'RL' : 'RR'),
+      tireGeometry: fastWheel,
+      caliperGeometry: null,
       center: new THREE.Vector3(x, y, z),
       isFront,
       isLeft,
+      tireCount: 1,
+      caliperCount: 0,
     })),
     fastWheelGeo: fastWheel,
+    clusterMap: {
+      FrontBumper: [], Hood: [], LeftDoor: [], RightDoor: [], RearDeck: [], Roof: [], Wheels: [],
+    },
     isFallback: true,
   };
 }
@@ -474,6 +677,16 @@ export interface VehicleRigProps {
   wheelSpinRef?: { current: number };
   steeringAngleRef?: { current: number };
   shieldActiveRef?: { current: boolean };
+  turretYawRef?: { current: number };
+  turretPitchRef?: { current: number };
+  muzzleFlashRef?: { current: number };
+  barrelSpinRef?: { current: number };
+  activeWeaponRef?: { current: 'vulcan' | 'missile' | 'laser' | 'shock' };
+  missilePodRef?: { current: number };
+  // Enemy Sprint 2 destruction & status refs (zero React re-renders!)
+  burstTiresRef?: { current: { FL: boolean; FR: boolean; RL: boolean; RR: boolean } };
+  stunTimerRef?: { current: number };
+  meltTargetRef?: { current: { x: number; y: number; z: number; intensity: number; scorch: number } };
   interceptorActive?: boolean;
 }
 
@@ -497,10 +710,20 @@ export function VehicleRig({
   wheelSpinRef,
   steeringAngleRef,
   shieldActiveRef,
+  turretYawRef,
+  turretPitchRef,
+  muzzleFlashRef,
+  barrelSpinRef,
+  activeWeaponRef,
+  missilePodRef,
+  burstTiresRef,
+  stunTimerRef,
+  meltTargetRef,
   interceptorActive = false,
 }: VehicleRigProps) {
   const wheelPivotRefs = useRef<Array<THREE.Group | null>>([]);
   const wheelSpinRefs = useRef<Array<THREE.Group | null>>([]);
+  const wheelOuterRefs = useRef<Array<THREE.Mesh | null>>([]);
   const taillightMatRef = useRef<THREE.MeshStandardNodeMaterial>(null);
   const spotTargetLRef = useRef<THREE.Object3D>(null);
   const spotTargetRRef = useRef<THREE.Object3D>(null);
@@ -513,6 +736,17 @@ export function VehicleRig({
   const wingLRef = useRef<THREE.Mesh>(null);
   const wingRRef = useRef<THREE.Mesh>(null);
   const auraRingRef = useRef<THREE.Mesh>(null);
+  const turretYawGroupRef = useRef<THREE.Group>(null);
+  const turretPitchGroupRef = useRef<THREE.Group>(null);
+  const barrelSpinLRef = useRef<THREE.Group>(null);
+  const barrelSpinRRef = useRef<THREE.Group>(null);
+  const missilePodLRef = useRef<THREE.Group>(null);
+  const missilePodRRef = useRef<THREE.Group>(null);
+  const teslaEmitterRef = useRef<THREE.Group>(null);
+  const stunBandsRef = useRef<THREE.Group>(null);
+  const muzzleLRef = useRef<THREE.Mesh>(null);
+  const muzzleRRef = useRef<THREE.Mesh>(null);
+  const meltHandleRef = useRef<EnemyMeltMaterialHandle | null>(null);
 
   const tierSpec = isEnemy
     ? MUTATION_TIERS[Math.max(0, Math.min(MUTATION_TIERS.length - 1, mutationTier))]
@@ -520,16 +754,18 @@ export function VehicleRig({
   const playerEvo = isPlayer ? getPlayerEvolution(playerLevel) : null;
   const accentHex = tierSpec ? tierSpec.accentHex : playerEvo ? playerEvo.accentHex : underglowColor;
 
-  // Player uses velocity-banded TSL clearcoat paint; enemies use mutated dark-metallic paint per tier
+  // Player uses velocity-banded TSL clearcoat paint; enemies use TSL Thermal Metal Melting material
   const bodyPaintMat = useMemo(() => {
     if (isEnemy && tierSpec) {
-      const mat = new THREE.MeshStandardNodeMaterial();
-      mat.color.set(tierSpec.paintHex);
-      mat.metalness = tierSpec.metalness;
-      mat.roughness = tierSpec.roughness;
-      mat.envMapIntensity = 1.65;
-      return mat;
+      const handle = createEnemyMeltNodeMaterial(
+        tierSpec.paintHex,
+        tierSpec.metalness,
+        tierSpec.roughness
+      );
+      meltHandleRef.current = handle;
+      return handle.material;
     }
+    meltHandleRef.current = null;
     return createCarPaintNodeMaterial(paint, enableVelocityBands);
   }, [isEnemy, enableVelocityBands]);
 
@@ -667,11 +903,57 @@ export function VehicleRig({
     const spinVal = wheelSpinRef?.current ?? 0;
     const steerVal = steeringAngleRef?.current ?? 0;
 
+    const clampedSteer = THREE.MathUtils.clamp(steerVal, -0.48, 0.48);
+
     for (let i = 0; i < carTemplate.wheels.length; i++) {
-      const p = wheelPivotRefs.current[i];
-      const s = wheelSpinRefs.current[i];
-      if (s) s.rotation.x = spinVal;
-      if (p && carTemplate.wheels[i].isFront) p.rotation.y = steerVal;
+      const steerPivot = wheelPivotRefs.current[i];
+      const spinPivot = wheelSpinRefs.current[i];
+      const wm = wheelOuterRefs.current[i];
+      const wInfo = carTemplate.wheels[i];
+      if (spinPivot) spinPivot.rotation.x = spinVal;
+      if (steerPivot) {
+        if (wInfo.isFront) {
+          steerPivot.rotation.y += (clampedSteer - steerPivot.rotation.y) * Math.min(1, dt * 16);
+        } else {
+          steerPivot.rotation.y = 0;
+        }
+      }
+
+      // Popped tire hides rubber ring & clamps vertical offset strictly to baseCy +/- 0.08
+      if (steerPivot) {
+        const popped = burstTiresRef
+          ? (wInfo.isFront
+              ? (wInfo.isLeft ? burstTiresRef.current.FL : burstTiresRef.current.FR)
+              : (wInfo.isLeft ? burstTiresRef.current.RL : burstTiresRef.current.RR))
+          : false;
+        if (wm) wm.scale.setScalar(popped ? 0.62 : 1.0);
+        const suspOffset = THREE.MathUtils.clamp(popped ? -0.08 : 0, -0.08, 0.08);
+        steerPivot.position.y = wInfo.center.y + suspOffset;
+      }
+    }
+
+    // Update TSL Thermal Metal Melting uniforms on struck enemy cars
+    const mh = meltHandleRef.current;
+    if (mh && meltTargetRef) {
+      const mt = meltTargetRef.current;
+      mh.uMeltPoint.value.set(mt.x, mt.y, mt.z);
+      mh.uMeltIntensity.value = mt.intensity;
+      mh.uScorchMix.value = mt.scorch;
+    }
+
+    // Electric stun lightning bands + flickering dead headlights
+    const stunT = stunTimerRef?.current ?? 0;
+    const isStunned = stunT > 0;
+    if (stunBandsRef.current) {
+      stunBandsRef.current.visible = isStunned;
+      if (isStunned) {
+        stunBandsRef.current.rotation.y += dt * 11;
+        stunBandsRef.current.rotation.z = Math.sin(performance.now() * 0.04) * 0.22;
+      }
+    }
+    if (isEnemy) {
+      const flickerDead = isStunned && Math.sin(performance.now() * 0.08) > -0.15;
+      sharedMats.emissiveLight.emissiveIntensity = flickerDead ? 0.08 : 4.2;
     }
 
     if (taillightMatRef.current) {
@@ -711,6 +993,44 @@ export function VehicleRig({
     if (auraRingRef.current) {
       auraRingRef.current.rotation.z += dt * 1.4;
     }
+
+    // Smoothly rotate player twin-barrel roof turret toward crosshair world target
+    if (turretYawGroupRef.current && turretYawRef) {
+      turretYawGroupRef.current.rotation.y = turretYawRef.current;
+    }
+    if (turretPitchGroupRef.current && turretPitchRef) {
+      turretPitchGroupRef.current.rotation.x = turretPitchRef.current;
+    }
+    // Rotate twin Vulcan Gatling barrels when firing
+    const bSpin = barrelSpinRef?.current ?? 0;
+    if (barrelSpinLRef.current && barrelSpinRRef.current) {
+      barrelSpinLRef.current.rotation.z = bSpin;
+      barrelSpinRRef.current.rotation.z = -bSpin;
+    }
+    // Pop-up rear deck missile pods when Slot 2 MISSILE is selected
+    const podLift = activeWeaponRef?.current === 'missile' ? 0.16 : 0.0;
+    const podAnim = missilePodRef?.current ?? podLift;
+    if (missilePodLRef.current && missilePodRRef.current) {
+      missilePodLRef.current.position.y += (0.86 + podAnim - missilePodLRef.current.position.y) * Math.min(1, dt * 10);
+      missilePodRRef.current.position.y += (0.86 + podAnim - missilePodRRef.current.position.y) * Math.min(1, dt * 10);
+    }
+    // Glow Tesla coil when Slot 4 ELECTRIC SHOCK is active
+    if (teslaEmitterRef.current) {
+      teslaEmitterRef.current.visible = activeWeaponRef?.current === 'shock' || activeWeaponRef?.current === 'laser';
+      teslaEmitterRef.current.rotation.y += dt * (activeWeaponRef?.current === 'shock' ? 6.0 : 1.5);
+    }
+
+    const flash = muzzleFlashRef?.current ?? 0;
+    if (muzzleLRef.current && muzzleRRef.current) {
+      const show = flash > 0.05;
+      muzzleLRef.current.visible = show;
+      muzzleRRef.current.visible = show;
+      if (show) {
+        const s = 0.7 + flash * 1.1;
+        muzzleLRef.current.scale.set(s, s, s * 1.8);
+        muzzleRRef.current.scale.set(s, s, s * 1.8);
+      }
+    }
   });
 
   const alignRotY = ((modelAlign?.rotateYDeg ?? 0) * Math.PI) / 180;
@@ -729,7 +1049,8 @@ export function VehicleRig({
   const hasWarWings = Boolean(tierSpec?.hasWarWings);
   const hasExposedPlasma = Boolean(tierSpec?.hasExposedPlasma);
   const droneCount = tierSpec ? tierSpec.droneCount : playerEvo ? playerEvo.droneCount : 0;
-  const showRealWheels = isPlayer || isBoss || carTemplate.isFallback;
+  // Always use the exact recentered car.glb wheel pivot rig on both player and all cloned enemies
+  const showRealWheels = true;
 
   // Offset arrays for 1..4 roof/fender turrets
   const turretOffsets: Array<[number, number, number]> =
@@ -802,19 +1123,36 @@ export function VehicleRig({
           <mesh geometry={carTemplate.categories.EmissiveLights} material={sharedMats.emissiveLight} />
         )}
 
-        {/* Wheels (full car.glb rims on Player & Bosses; matching fast cylinder rims on minion fleet) */}
+        {/* Two-node recentered wheel pivot hierarchy: steerPivot (hub + caliper) -> spinPivot (tire/rim/disc) */}
         {carTemplate.wheels.map((w, idx) => (
           <group
-            key={idx}
+            key={w.label}
             ref={(el) => { wheelPivotRefs.current[idx] = el; }}
             position={[w.center.x, w.center.y, w.center.z]}
             rotation={[0, 0, hasHoverWheels ? (w.isLeft ? -0.32 : 0.32) : 0]}
           >
-            <group ref={(el) => { wheelSpinRefs.current[idx] = el; }}>
+            {/* Non-spinning brake caliper mounted directly inside steerPivot */}
+            {w.caliperGeometry && (
               <mesh
-                geometry={showRealWheels ? w.geometry : carTemplate.fastWheelGeo}
-                material={sharedMats.rimMat}
+                geometry={w.caliperGeometry}
+                material={sharedMats.accentEmissive}
               />
+            )}
+            {/* Spinning tire/rim/disc mounted inside spinPivot at local (0, 0, 0) */}
+            <group ref={(el) => { wheelSpinRefs.current[idx] = el; }}>
+              {showRealWheels && w.tireGeometry ? (
+                <mesh
+                  ref={(el) => { wheelOuterRefs.current[idx] = el; }}
+                  geometry={w.tireGeometry}
+                  material={sharedMats.rimMat}
+                />
+              ) : (
+                <mesh
+                  ref={(el) => { wheelOuterRefs.current[idx] = el; }}
+                  geometry={carTemplate.fastWheelGeo}
+                  material={sharedMats.rimMat}
+                />
+              )}
             </group>
             {/* Plasma hover rings for Tier 3+ hover-wheel mutated Lamborghinis */}
             {hasHoverWheels && (
@@ -836,20 +1174,149 @@ export function VehicleRig({
           />
         </mesh>
 
-        {/* Combat Weapon Turrets (1..4 roof/fender railguns) */}
-        {turretCount > 0 && (
+        {/* Player Visible Twin-Rotating Vulcan Turret + Pop-Up Missile Pods + Tesla Emitter */}
+        {isPlayer && (
+          <>
+            <group position={[0, 1.08, -0.58]} name="player-cyber-turret">
+              {/* Fixed armored base ring */}
+              <mesh material={sharedMats.carbon}>
+                <cylinderGeometry args={[0.42, 0.48, 0.14, 8]} />
+              </mesh>
+              <mesh position={[0, 0.08, 0]} material={sharedMats.accentEmissive}>
+                <torusGeometry args={[0.38, 0.025, 6, 16]} />
+              </mesh>
+              {/* Rotating Yaw Head */}
+              <group ref={turretYawGroupRef} position={[0, 0.16, 0]}>
+                <mesh material={sharedMats.carbon}>
+                  <boxGeometry args={[0.64, 0.2, 0.62]} />
+                </mesh>
+                <mesh position={[0.33, 0.02, 0]} material={sharedMats.accentEmissive}>
+                  <boxGeometry args={[0.04, 0.08, 0.54]} />
+                </mesh>
+                <mesh position={[-0.33, 0.02, 0]} material={sharedMats.accentEmissive}>
+                  <boxGeometry args={[0.04, 0.08, 0.54]} />
+                </mesh>
+                {/* Rooftop Tesla / Thermal Emitter Coil */}
+                <group ref={teslaEmitterRef} position={[0, 0.24, -0.06]} visible={false}>
+                  <mesh material={sharedMats.chrome}>
+                    <cylinderGeometry args={[0.04, 0.07, 0.34, 8]} />
+                  </mesh>
+                  <mesh position={[0, 0.12, 0]} rotation={[Math.PI / 2, 0, 0]}>
+                    <torusGeometry args={[0.16, 0.024, 6, 14]} />
+                    <meshBasicNodeMaterial color="#7dd3fc" />
+                  </mesh>
+                  <mesh position={[0, 0.2, 0]}>
+                    <sphereGeometry args={[0.085, 8, 8]} />
+                    <meshBasicNodeMaterial color="#e0f2fe" />
+                  </mesh>
+                </group>
+                {/* Pitching Twin Rotating Gatling Barrels + Muzzle Flashes */}
+                <group ref={turretPitchGroupRef} position={[0, 0.02, 0.12]}>
+                  <group ref={barrelSpinLRef} position={[0.19, 0, 0.58]}>
+                    <mesh position={[0.032, 0, 0]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.chrome}>
+                      <cylinderGeometry args={[0.024, 0.026, 1.05, 6]} />
+                    </mesh>
+                    <mesh position={[-0.032, 0, 0]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.chrome}>
+                      <cylinderGeometry args={[0.024, 0.026, 1.05, 6]} />
+                    </mesh>
+                    <mesh position={[0, 0.032, 0]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.chrome}>
+                      <cylinderGeometry args={[0.024, 0.026, 1.05, 6]} />
+                    </mesh>
+                    <mesh position={[0, 0, 0.44]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.carbon}>
+                      <cylinderGeometry args={[0.068, 0.068, 0.08, 8]} />
+                    </mesh>
+                  </group>
+                  <group ref={barrelSpinRRef} position={[-0.19, 0, 0.58]}>
+                    <mesh position={[0.032, 0, 0]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.chrome}>
+                      <cylinderGeometry args={[0.024, 0.026, 1.05, 6]} />
+                    </mesh>
+                    <mesh position={[-0.032, 0, 0]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.chrome}>
+                      <cylinderGeometry args={[0.024, 0.026, 1.05, 6]} />
+                    </mesh>
+                    <mesh position={[0, 0.032, 0]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.chrome}>
+                      <cylinderGeometry args={[0.024, 0.026, 1.05, 6]} />
+                    </mesh>
+                    <mesh position={[0, 0, 0.44]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.carbon}>
+                      <cylinderGeometry args={[0.068, 0.068, 0.08, 8]} />
+                    </mesh>
+                  </group>
+                  <mesh position={[0.19, 0.075, 0.55]} material={sharedMats.accentEmissive}>
+                    <boxGeometry args={[0.026, 0.026, 0.92]} />
+                  </mesh>
+                  <mesh position={[-0.19, 0.075, 0.55]} material={sharedMats.accentEmissive}>
+                    <boxGeometry args={[0.026, 0.026, 0.92]} />
+                  </mesh>
+                  <mesh ref={muzzleLRef} position={[0.19, 0, 1.38]} rotation={[Math.PI / 2, 0, 0]} visible={false}>
+                    <coneGeometry args={[0.085, 0.58, 4]} />
+                    <meshBasicNodeMaterial color="#fff3c4" transparent opacity={0.95} blending={THREE.AdditiveBlending} depthWrite={false} />
+                  </mesh>
+                  <mesh ref={muzzleRRef} position={[-0.19, 0, 1.38]} rotation={[Math.PI / 2, 0, 0]} visible={false}>
+                    <coneGeometry args={[0.085, 0.58, 4]} />
+                    <meshBasicNodeMaterial color="#fff3c4" transparent opacity={0.95} blending={THREE.AdditiveBlending} depthWrite={false} />
+                  </mesh>
+                </group>
+              </group>
+            </group>
+
+            {/* Compact Twin Pop-Up Missile Pods on Rear Deck Shoulders */}
+            <group ref={missilePodLRef} position={[0.72, 0.86, -1.55]} name="missile-pod-l">
+              <mesh material={sharedMats.carbon}>
+                <boxGeometry args={[0.28, 0.18, 0.52]} />
+              </mesh>
+              <mesh position={[0.06, 0.02, 0.27]} rotation={[Math.PI / 2, 0, 0]}>
+                <cylinderGeometry args={[0.045, 0.045, 0.04, 8]} />
+                <meshBasicNodeMaterial color="#fb923c" />
+              </mesh>
+              <mesh position={[-0.06, 0.02, 0.27]} rotation={[Math.PI / 2, 0, 0]}>
+                <cylinderGeometry args={[0.045, 0.045, 0.04, 8]} />
+                <meshBasicNodeMaterial color="#fb923c" />
+              </mesh>
+            </group>
+            <group ref={missilePodRRef} position={[-0.72, 0.86, -1.55]} name="missile-pod-r">
+              <mesh material={sharedMats.carbon}>
+                <boxGeometry args={[0.28, 0.18, 0.52]} />
+              </mesh>
+              <mesh position={[0.06, 0.02, 0.27]} rotation={[Math.PI / 2, 0, 0]}>
+                <cylinderGeometry args={[0.045, 0.045, 0.04, 8]} />
+                <meshBasicNodeMaterial color="#fb923c" />
+              </mesh>
+              <mesh position={[-0.06, 0.02, 0.27]} rotation={[Math.PI / 2, 0, 0]}>
+                <cylinderGeometry args={[0.045, 0.045, 0.04, 8]} />
+                <meshBasicNodeMaterial color="#fb923c" />
+              </mesh>
+            </group>
+          </>
+        )}
+
+        {/* Electric Stun Overlay: 3 crackling blue-white arcing bands wrapped around stunned cars */}
+        {isEnemy && (
+          <group ref={stunBandsRef} position={[0, 0.68, 0]} visible={false}>
+            <mesh rotation={[Math.PI / 2, 0.25, 0]}>
+              <torusGeometry args={[1.42, 0.04, 6, 20]} />
+              <meshBasicNodeMaterial color="#e0f2fe" transparent opacity={0.95} blending={THREE.AdditiveBlending} depthWrite={false} />
+            </mesh>
+            <mesh rotation={[Math.PI / 2 - 0.35, -0.45, 0]} position={[0, 0.16, 0.35]}>
+              <torusGeometry args={[1.28, 0.036, 6, 18]} />
+              <meshBasicNodeMaterial color="#38bdf8" transparent opacity={0.9} blending={THREE.AdditiveBlending} depthWrite={false} />
+            </mesh>
+            <mesh rotation={[Math.PI / 2 + 0.32, 0.5, 0]} position={[0, -0.05, -0.35]}>
+              <torusGeometry args={[1.34, 0.038, 6, 18]} />
+              <meshBasicNodeMaterial color="#7dd3fc" transparent opacity={0.9} blending={THREE.AdditiveBlending} depthWrite={false} />
+            </mesh>
+          </group>
+        )}
+
+        {/* Enemy Combat Weapon Turrets (1..4 roof/fender railguns) */}
+        {!isPlayer && turretCount > 0 && (
           <group name="combat-turrets">
             {turretOffsets.map(([tx, ty, tz], i) => (
               <group key={i} position={[tx, ty, tz]}>
-                {/* Base housing */}
                 <mesh material={sharedMats.carbon}>
                   <boxGeometry args={[0.26, 0.16, 0.42]} />
                 </mesh>
-                {/* Barrel */}
                 <mesh material={sharedMats.chrome} position={[0, 0.03, 0.34]} rotation={[Math.PI / 2, 0, 0]}>
                   <cylinderGeometry args={[0.042, 0.052, 0.56, 8]} />
                 </mesh>
-                {/* Glowing plasma emitter muzzle */}
                 <mesh material={sharedMats.accentEmissive} position={[0, 0.03, 0.63]}>
                   <boxGeometry args={[0.085, 0.085, 0.09]} />
                 </mesh>
