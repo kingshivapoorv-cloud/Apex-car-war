@@ -29,9 +29,13 @@ jobs:
           npm install --legacy-peer-deps
           npx vite build
 
-      - name: Wrap with Capacitor Android
+      - name: Install Capacitor and Assets Tool
         run: |
           npm install --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
+          npm install --legacy-peer-deps -D @capacitor/assets
+
+      - name: Create Capacitor Config
+        run: |
           cat << 'EOF' > capacitor.config.json
           {
             "appId": "com.apex.carwar",
@@ -42,8 +46,27 @@ jobs:
             }
           }
           EOF
+
+      - name: Initialize Android Project
+        run: |
           rm -rf android
           npx cap add android
+
+      - name: Prepare and Generate Custom App Icon
+        run: |
+          mkdir -p assets
+          IMG=$(find . -maxdepth 1 -type f \( -iname "*.png" -o -iname "*.jpg" -o -iname "*.jpeg" \) | head -n 1)
+          if [ -z "$IMG" ]; then
+            echo "ERROR: No PNG or JPG icon image found in the main repo folder!"
+            exit 1
+          fi
+          EXT=$(echo "${IMG##*.}" | tr '[:upper:]' '[:lower:]')
+          if [ "$EXT" = "jpeg" ]; then EXT="jpg"; fi
+          cp "$IMG" "assets/logo.$EXT"
+          npx @capacitor/assets generate --android --iconBackgroundColor '#070A0F' --iconBackgroundColorDark '#070A0F' --splashBackgroundColor '#070A0F' --splashBackgroundColorDark '#070A0F'
+
+      - name: Force Landscape Mode
+        run: |
           sed -i 's/android:launchMode="singleTask"/android:launchMode="singleTask" android:screenOrientation="sensorLandscape"/' android/app/src/main/AndroidManifest.xml
           npx cap sync android
 
