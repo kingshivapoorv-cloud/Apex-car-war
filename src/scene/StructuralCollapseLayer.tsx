@@ -16,11 +16,23 @@ import { getSharedCityLayout, type CityBlock } from '../engine/cityLayout';
 import { getOfficeTowerPBR } from '../engine/cityTextures';
 import { audioEngine } from '../engine/audioEngine';
 import { useGameStore } from '../store/gameStore';
-import { UnifiedDestructionEngine } from '../physics/UnifiedDestructionEngine';
+import {
+  FLOOR_GRID_X,
+  FLOOR_GRID_Y,
+  FLOOR_GRID_Z,
+  SHARED_VOXEL_BUDGET,
+  UnifiedDestructionEngine,
+  type QuadrantKey,
+} from '../physics/UnifiedDestructionEngine';
 import { DebrisDamageSystem } from '../physics/DebrisDamageSystem';
 
 export const unifiedDestructionEngine = new UnifiedDestructionEngine();
 export const debrisDamageSystem = new DebrisDamageSystem();
+
+const _voxDummy = new THREE.Object3D();
+const _voxColorMasonry = new THREE.Color('#64748b');
+const _voxColorSteel = new THREE.Color('#cbd5e1');
+const QUAD_KEYS: readonly QuadrantKey[] = ['NE', 'NW', 'SE', 'SW'];
 
 // Global zero-alloc structural destruction bridge shared by WorldScene, CityWorld & EntryCinematicDirector
 export interface StructuralHitCallbackPayload {
@@ -94,6 +106,9 @@ export function StructuralCollapseLayer() {
   const activeSlotIdsRef = useRef<Array<string | null>>(Array(ACTIVE_SLOTS).fill(null));
   const activePivotRefs = useRef<Array<THREE.Group | null>>([]);
   const activeUpperBodyRefs = useRef<Array<RapierRigidBody | null>>([]);
+  const activeQuadBodyRefs = useRef<Array<RapierRigidBody | null>>([]);
+  const voxelInstancedRef = useRef<THREE.InstancedMesh>(null);
+  const voxelDirtyRef = useRef(true);
   const activeBodyRefs = useRef<Array<THREE.Mesh | null>>([]);
   const activeCoreRefs = useRef<Array<THREE.Mesh | null>>([]);
 
@@ -220,6 +235,8 @@ export function StructuralCollapseLayer() {
         if (!s || !b) return null;
         // Lazily pixelate hit floor (8x3x8 hollow perimeter + steel corner pillars + NE/NW/SE/SW quadrant colliders)
         unifiedDestructionEngine.damageBuildingAt(buildingId, hitX, hitY, hitZ, kind === 'blast' ? 7.5 : 4.2, damage ?? 95);
+        voxelDirtyRef.current = true;
+        claimVisualSlot(buildingId);
         const res = applyStructuralDamage(s, hitX, hitZ, kind, damage);
         const muted = useGameStore.getState().audioMuted;
 
@@ -258,6 +275,18 @@ export function StructuralCollapseLayer() {
       resetAll() {
         structuralBridge.collapsedIds.clear();
         activeSlotIdsRef.current.fill(null);
+        unifiedDestructionEngine.buildings.forEach((ub) => {
+          ub.activeFloors.clear();
+          ub.lowestIntactFloor = 0;
+          ub.upperDropY = 0;
+          ub.upperVelY = 0;
+          ub.upperTiltX = 0;
+          ub.upperTiltZ = 0;
+          ub.collapsing = false;
+          ub.collapsed = false;
+        });
+        debrisDamageSystem.reset();
+        voxelDirtyRef.current = true;
         for (const b of layout.blocks) {
           structuralBridge.states.set(
             b.id,
@@ -340,15 +369,84 @@ export function StructuralCollapseLayer() {
         upperBody.setNextKinematicRotation({ x: _quat.x, y: _quat.y, z: _quat.z, w: _quat.w });
       }
 
+      // Sync 4 lightweight NE/NW/SE/SW sub-quadrant colliders for any lazily pixelated Floor 0
+      const ub = unifiedDestructionEngine.buildings.get(id);
+      const firstFloor = ub?.activeFloors.values().next().value;
+      for (let qi = 0; qi < 4; qi++) {
+        const qb = activeQuadBodyRefs.current[i * 4 + qi];
+        if (!qb) continue;
+        const qKey = QUAD_KEYS[qi];
+        if (!ub || !firstFloor || !firstFloor.quadrantsActive[qKey]) {
+          qb.setNextKinematicTranslation({ x: 0, y: -240 - i * 8 - qi, z: 0 });
+        } else {
+          const sx = qKey === 'NE' || qKey === 'SE' ? 1 : -1;
+          const sz = qKey === 'NE' || qKey === 'NW' ? 1 : -1;
+          qb.setNextKinematicTranslation({
+            x: b.x + sx * b.w * 0.25,
+            y: firstFloor.floorIndex * ub.floorHeight + ub.floorHeight * 0.5,
+            z: b.z + sz * b.d * 0.25,
+          });
+        }
+      }
+
       if (step.justFinishedCollapse && !s.crushChecked) {
         s.crushChecked = true;
         structuralBridge.api?.spawnRubbleAt(b.x, 2, b.z, s.tiltDirX || 1, s.tiltDirZ, 12);
       }
     }
+
+    // Dirty-flag rebuild of the single shared 1,800-voxel InstancedMesh (zero per-frame rebuild when idle!)
+    const vMesh = voxelInstancedRef.current;
+    if (vMesh && voxelDirtyRef.current) {
+      voxelDirtyRef.current = false;
+      let cursor = 0;
+      for (const ub of unifiedDestructionEngine.buildings.values()) {
+        if (ub.activeFloors.size === 0) continue;
+        const cellW = ub.width / FLOOR_GRID_X;
+        const cellH = ub.floorHeight / FLOOR_GRID_Y;
+        const cellD = ub.depth / FLOOR_GRID_Z;
+        const halfW = ub.width * 0.5;
+        const halfD = ub.depth * 0.5;
+        for (const fl of ub.activeFloors.values()) {
+          for (let vy = 0; vy < FLOOR_GRID_Y; vy++) {
+            const cy = fl.floorIndex * ub.floorHeight + (vy + 0.5) * cellH;
+            for (let vz = 0; vz < FLOOR_GRID_Z; vz++) {
+              const cz = ub.centerZ - halfD + (vz + 0.5) * cellD;
+              for (let vx = 0; vx < FLOOR_GRID_X; vx++) {
+                const hp = fl.hpGrid[vx + FLOOR_GRID_X * (vz + FLOOR_GRID_Z * vy)];
+                if (hp === 0 || cursor >= SHARED_VOXEL_BUDGET) continue;
+                const cx = ub.centerX - halfW + (vx + 0.5) * cellW;
+                _voxDummy.position.set(cx, cy, cz);
+                _voxDummy.scale.set(cellW * 0.94, cellH * 0.94, cellD * 0.94);
+                _voxDummy.rotation.set(0, 0, 0);
+                _voxDummy.updateMatrix();
+                vMesh.setMatrixAt(cursor, _voxDummy.matrix);
+                const isCorner = (vx === 0 || vx === FLOOR_GRID_X - 1) && (vz === 0 || vz === FLOOR_GRID_Z - 1);
+                vMesh.setColorAt(cursor, isCorner ? _voxColorSteel : _voxColorMasonry);
+                cursor++;
+              }
+            }
+          }
+        }
+      }
+      vMesh.count = cursor;
+      vMesh.instanceMatrix.needsUpdate = true;
+      if (vMesh.instanceColor) vMesh.instanceColor.needsUpdate = true;
+    }
   });
 
   return (
     <group name="structural-collapse-layer">
+      {/* Single Shared 1,800-Voxel InstancedMesh for Lazy Floor-by-Floor Hollow Walls & Steel Corner Pillars */}
+      <instancedMesh
+        ref={voxelInstancedRef}
+        args={[undefined, undefined, SHARED_VOXEL_BUDGET]}
+        frustumCulled={false}
+        material={mats.concrete}
+      >
+        <boxGeometry args={[1, 1, 1]} />
+      </instancedMesh>
+
       {/* Up to 6 active shaking/tilting/toppling building proxy superstructures + kinematicPositionBased Rapier collider */}
       {Array.from({ length: ACTIVE_SLOTS }).map((_, i) => (
         <group key={`col-slot-wrap-${i}`}>
@@ -360,6 +458,18 @@ export function StructuralCollapseLayer() {
           >
             <CuboidCollider args={[9, 14, 9]} friction={0.6} restitution={0.18} />
           </RigidBody>
+          {/* 4 Sub-Quadrant Rapier Colliders (NE/NW/SE/SW) dropped below ground when <20% solid */}
+          {[0, 1, 2, 3].map((qi) => (
+            <RigidBody
+              key={`quad-${i}-${qi}`}
+              ref={(el) => { activeQuadBodyRefs.current[i * 4 + qi] = el; }}
+              type="kinematicPosition"
+              position={[0, -240 - i * 8 - qi, 0]}
+              colliders={false}
+            >
+              <CuboidCollider args={[4.5, 2.1, 4.5]} friction={0.75} restitution={0.12} />
+            </RigidBody>
+          ))}
           <group
             ref={(el) => { activePivotRefs.current[i] = el; }}
             visible={false}

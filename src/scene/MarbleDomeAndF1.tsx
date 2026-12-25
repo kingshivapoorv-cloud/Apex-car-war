@@ -15,6 +15,7 @@ import {
   getVeinedMarbleTexture,
 } from '../engine/cityTextures';
 import { dayNightBridge } from './DayNightSky';
+import { unifiedDestructionEngine } from './StructuralCollapseLayer';
 
 function bakeWorldTrimesh(
   geo: THREE.BufferGeometry,
@@ -191,6 +192,7 @@ export function MarbleDomeAndF1({ pillarsRef }: MarbleDomeAndF1Props) {
   const coreEmblemRef = useRef<THREE.Group>(null);
   const coreRingRef = useRef<THREE.Mesh>(null);
   const chandelierRefs = useRef<Array<THREE.Group | null>>([]);
+  const superDomeGroupRef = useRef<THREE.Group>(null);
   const gantryLightsRef = useRef<Array<THREE.MeshStandardMaterial | null>>([]);
   const aerialRingRefs = useRef<Array<THREE.Mesh | null>>([]);
   const pillarGroupRefs = useRef<Array<THREE.Group | null>>([]);
@@ -418,10 +420,23 @@ export function MarbleDomeAndF1({ pillarsRef }: MarbleDomeAndF1Props) {
     const night = dayNightBridge.nightFactor;
 
     // Make the Imperial Palace glow like a jewel at dusk & starry night!
-    mats.palaceUplight.emissiveIntensity = 0.25 + night * 2.4;
+    const pState = unifiedDestructionEngine.palace;
+    const warningActive = pState.warningTimerSec > 0 && !pState.domeCollapsing;
+    if (warningActive) {
+      const flash = 0.5 + 0.5 * Math.sin(now * 16.0);
+      mats.palaceUplight.emissive.set('#ff3b1f');
+      mats.palaceUplight.emissiveIntensity = 1.6 + flash * 3.8;
+    } else {
+      mats.palaceUplight.emissive.set('#ffdfb0');
+      mats.palaceUplight.emissiveIntensity = 0.25 + night * 2.4;
+    }
     mats.goldGlow.emissiveIntensity = 0.9 + night * 2.1;
     mats.clerestoryGlass.emissiveIntensity = 0.2 + night * 1.45;
     mats.fountainWater.emissiveIntensity = 0.22 + night * 0.95;
+
+    if (superDomeGroupRef.current) {
+      superDomeGroupRef.current.position.y = pState.domeDropY;
+    }
 
     if (coreEmblemRef.current) {
       coreEmblemRef.current.rotation.y += dt * 0.85;
@@ -432,7 +447,18 @@ export function MarbleDomeAndF1({ pillarsRef }: MarbleDomeAndF1Props) {
     }
     for (let i = 0; i < chandelierRefs.current.length; i++) {
       const ch = chandelierRefs.current[i];
-      if (ch) ch.rotation.y += dt * (i % 2 === 0 ? 0.14 : -0.14);
+      if (!ch) continue;
+      const chState = pState.chandeliers[i % pState.chandeliers.length];
+      if (chState && chState.dropped) {
+        const baseCy = i === 0 ? 44 : 29;
+        ch.position.y = Math.max(MARBLE_DOME.plinthHeight + 1.4, chState.y + pState.domeDropY * 0.3);
+        if (!chState.landed) ch.rotation.y += dt * 1.8;
+        else ch.rotation.z = 0.24 * (i % 2 === 0 ? 1 : -1);
+        void baseCy;
+      } else {
+        ch.position.y = (i === 0 ? 44 : 29) + pState.domeDropY;
+        ch.rotation.y += dt * (i % 2 === 0 ? 0.14 : -0.14);
+      }
     }
 
     const cycle = now % 6;
@@ -631,39 +657,41 @@ export function MarbleDomeAndF1({ pillarsRef }: MarbleDomeAndF1Props) {
           );
         })}
 
-        {/* Drum Entablature, Crystal Clerestory Gallery & Night Uplight Cornice */}
-        <mesh position={[0, domeBaseY + 3.2, 0]} material={mats.marbleMat}>
-          <cylinderGeometry args={[domeR + 2.4, domeR + 2.8, 6.4, 56, 1, true]} />
-        </mesh>
-        <mesh position={[0, domeBaseY + 8.5, 0]} material={mats.clerestoryGlass}>
-          <cylinderGeometry args={[domeR + 0.8, domeR + 0.8, 5.2, 48, 1, true]} />
-        </mesh>
-        <mesh position={[0, domeBaseY, 0]} rotation={[Math.PI / 2, 0, 0]} material={mats.antiqueGold}>
-          <torusGeometry args={[domeR + 1.8, 1.25, 10, 56]} />
-        </mesh>
-        <mesh position={[0, domeBaseY + 6.4, 0]} rotation={[Math.PI / 2, 0, 0]} material={mats.palaceUplight}>
-          <torusGeometry args={[domeR + 1.4, 0.55, 8, 56]} />
-        </mesh>
-
-        {/* COLOSSAL 92-UNIT CENTRAL SUPER-DOME with 24 Brushed Antique-Gold Arch Ribs & Sky Oculus */}
-        <mesh position={[0, domeBaseY + 4.5, 0]} scale={[1, domeScaleY * 0.92, 1]} material={mats.domeOuter}>
-          <sphereGeometry args={[domeR, 42, 18, 0, Math.PI * 2, 0.25, Math.PI * 0.5 - 0.25]} />
-        </mesh>
-        {ribAngles.map((ang, i) => (
-          <mesh
-            key={`rib-${i}`}
-            position={[0, domeBaseY + 4.5, 0]}
-            rotation={[0, ang, 0]}
-            scale={[1, domeScaleY * 0.92, 1]}
-            material={mats.antiqueGold}
-          >
-            <torusGeometry args={[domeR + 0.45, 0.65, 6, 32, Math.PI * 0.41]} />
+        {/* Drum Entablature, Crystal Clerestory Gallery & 92u Super-Dome (drops vertically on collapse!) */}
+        <group ref={superDomeGroupRef} name="palace-super-dome-crush-group">
+          <mesh position={[0, domeBaseY + 3.2, 0]} material={mats.marbleMat}>
+            <cylinderGeometry args={[domeR + 2.4, domeR + 2.8, 6.4, 56, 1, true]} />
           </mesh>
-        ))}
-        {/* Sunlit Sky Oculus Golden Crown Ring + Tall Imperial Spire */}
-        <mesh position={[0, MARBLE_DOME.domeHeight - 0.8, 0]} rotation={[Math.PI / 2, 0, 0]} material={mats.goldGlow}>
-          <torusGeometry args={[MARBLE_DOME.oculusRadius, 1.25, 10, 36]} />
-        </mesh>
+          <mesh position={[0, domeBaseY + 8.5, 0]} material={mats.clerestoryGlass}>
+            <cylinderGeometry args={[domeR + 0.8, domeR + 0.8, 5.2, 48, 1, true]} />
+          </mesh>
+          <mesh position={[0, domeBaseY, 0]} rotation={[Math.PI / 2, 0, 0]} material={mats.antiqueGold}>
+            <torusGeometry args={[domeR + 1.8, 1.25, 10, 56]} />
+          </mesh>
+          <mesh position={[0, domeBaseY + 6.4, 0]} rotation={[Math.PI / 2, 0, 0]} material={mats.palaceUplight}>
+            <torusGeometry args={[domeR + 1.4, 0.55, 8, 56]} />
+          </mesh>
+
+          {/* COLOSSAL 92-UNIT CENTRAL SUPER-DOME with 24 Brushed Antique-Gold Arch Ribs & Sky Oculus */}
+          <mesh position={[0, domeBaseY + 4.5, 0]} scale={[1, domeScaleY * 0.92, 1]} material={mats.domeOuter}>
+            <sphereGeometry args={[domeR, 42, 18, 0, Math.PI * 2, 0.25, Math.PI * 0.5 - 0.25]} />
+          </mesh>
+          {ribAngles.map((ang, i) => (
+            <mesh
+              key={`rib-${i}`}
+              position={[0, domeBaseY + 4.5, 0]}
+              rotation={[0, ang, 0]}
+              scale={[1, domeScaleY * 0.92, 1]}
+              material={mats.antiqueGold}
+            >
+              <torusGeometry args={[domeR + 0.45, 0.65, 6, 32, Math.PI * 0.41]} />
+            </mesh>
+          ))}
+          {/* Sunlit Sky Oculus Golden Crown Ring + Tall Imperial Spire */}
+          <mesh position={[0, MARBLE_DOME.domeHeight - 0.8, 0]} rotation={[Math.PI / 2, 0, 0]} material={mats.goldGlow}>
+            <torusGeometry args={[MARBLE_DOME.oculusRadius, 1.25, 10, 36]} />
+          </mesh>
+        </group>
         {/* Hanging Giant Golden Palace Chandeliers illuminating interior vaults */}
         {[
           [0, 44, 0],

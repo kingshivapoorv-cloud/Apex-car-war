@@ -109,12 +109,22 @@ import {
   ROCKET_OVERDRIVE_TRAUMA,
   ROCKET_RELOAD_CLUNK_HAPTIC_MS,
   ROCKET_TUBE_LOCAL_OFFSETS,
+  computeOverdriveLaunchSchedule,
   createRocketLauncherState,
   fireAllSixRockets,
   fireRocketSalvo,
   stepRocketLauncher,
 } from '../engine/rocketLauncher';
-import { structuralBridge } from './StructuralCollapseLayer';
+import {
+  debrisDamageSystem,
+  structuralBridge,
+  unifiedDestructionEngine,
+} from './StructuralCollapseLayer';
+import {
+  computeWeaponFlipBlast,
+  stepInvertedRecovery,
+} from '../physics/WeaponFlipPhysics';
+import { computeCrushDamage } from '../physics/DebrisDamageSystem';
 import {
   computeSpeedFovBoost,
   computeSpeedIntensity,
@@ -842,6 +852,9 @@ function SprintOneRig({
   const rocketLauncherStateRef = useRef(createRocketLauncherState());
   const rocketOverdriveRef = useRef(false);
   const missileHoldSecRef = useRef(0);
+  const invertedTimerRef = useRef(0);
+  const overdriveQueueRef = useRef<Array<{ tube: number; fireAtS: number; targetIdx: number; targetX: number; targetY: number; targetZ: number }>>([]);
+  const overdriveElapsedRef = useRef(0);
   const liveSpeedAnchorRef = useRef({ x: 0, y: 0, z: 0, yaw: 0 });
   const shockRecoilRef = useRef(0);
   const shockSlideZRef = useRef(0.05);
@@ -982,6 +995,17 @@ function SprintOneRig({
     sim.traumaPitch = 0;
     sim.fovKick = 0;
     rocketLauncherStateRef.current = createRocketLauncherState();
+    overdriveQueueRef.current.length = 0;
+    overdriveElapsedRef.current = 0;
+    invertedTimerRef.current = 0;
+    const ps = unifiedDestructionEngine.palace;
+    ps.warningTimerSec = 0;
+    ps.domeCollapsing = false;
+    ps.domeCollapsed = false;
+    ps.domeDropY = 0;
+    ps.domeVelY = 0;
+    ps.pillars.forEach((pl) => { pl.hpGrid = null; pl.collapsed = false; pl.survivingVoxels = 54; });
+    ps.chandeliers.forEach((ch, ci) => { ch.y = ci === 0 ? 44 : 29; ch.vy = 0; ch.dropped = false; ch.landed = false; });
     structuralBridge.api?.resetAll();
     patrolsRef.current.forEach((p, i) => {
       const spot = INITIAL_VILLAIN_SPOTS[i % INITIAL_VILLAIN_SPOTS.length];
@@ -1325,6 +1349,21 @@ function SprintOneRig({
       store.phase === 'playing' && !store.photoMode && !store.garageOpen && !sim.playerDead;
     const mass = Math.max(800, body.mass() || 1450);
 
+    // Inverted auto-righting recovery (> 2.0s upside down when carUpDot < -0.2)
+    let didAutoRight = false;
+    if (physicsActive) {
+      const inv = stepInvertedRecovery(invertedTimerRef.current, chassisUp.y, dt);
+      invertedTimerRef.current = inv.invertedTimerSec;
+      if (inv.shouldTipRight) {
+        invertedTimerRef.current = 0;
+        body.applyImpulse({ x: 0, y: mass * 9.5, z: 0 }, true);
+        body.applyTorqueImpulse({ x: 0, y: 0, z: mass * 16.0 }, true);
+        didAutoRight = true;
+      }
+    } else {
+      invertedTimerRef.current = 0;
+    }
+
     // 4-Wheel Rapier Raycast Suspension
     const restLen = 0.62;
     const springK = 28500;
@@ -1620,6 +1659,9 @@ function SprintOneRig({
         remaining: 1.5,
       };
     };
+    if (didAutoRight) {
+      pushCallout('AUTO-RIGHTING', 'cyan');
+    }
 
     // Decay directional crimson hit vignette, shield break warning & slow shield regen out of combat
     sim.hitFlashAlpha = Math.max(0, sim.hitFlashAlpha - dt * 2.4);
@@ -2470,6 +2512,14 @@ function SprintOneRig({
         if (hy > pl.height + MARBLE_DOME.plinthHeight + 1.5) continue;
         if (Math.hypot(hx - pl.x, hz - pl.z) < pl.radius + radius) {
           pl.hp = Math.max(0, pl.hp - dmg);
+          const upRes = unifiedDestructionEngine.damagePalacePillar(k, dmg);
+          if (upRes.warningStarted) {
+            pushCallout('DOME COLLAPSE IN 3S', 'red');
+            audioEngine.playBuildingGroan();
+          }
+          if (upRes.chandelierDropped !== null) {
+            pushCallout('CHANDELIER DROPPING', 'amber');
+          }
           fx?.spawnMarbleDust(pl.x, Math.max(2.2, hy), pl.z, 9);
           if (pl.hp <= 0) {
             fx?.spawnMarbleDust(pl.x, 7.5, pl.z, 22);
@@ -2482,6 +2532,39 @@ function SprintOneRig({
       }
       return false;
     };
+
+    // Live falling debris impact damage + Palace 92m Super-Dome vertical crush damage
+    if (physicsActive) {
+      const pDebHit = debrisDamageSystem.evaluateVehicleHit(pos.x, pos.y + 0.7, pos.z, lv.x, lv.y, lv.z, 2.2);
+      if (pDebHit.totalDamage > 0) {
+        applyPlayerHit(pDebHit.totalDamage * dt * 8.0, pos.x, pos.z, pDebHit.totalDamage > 35);
+      }
+      const pState = unifiedDestructionEngine.palace;
+      if (pState.domeCollapsing && Math.abs(pState.domeDropY) > 16) {
+        if (Math.hypot(pos.x, pos.z) < MARBLE_DOME.domeRadius) {
+          applyPlayerHit(computeCrushDamage(true, sim.hp + sim.shield, dt), pos.x, pos.z, true);
+        }
+        for (let pi = 0; pi < patrols.length; pi++) {
+          const ep = patrols[pi];
+          if (ep.respawnTimer > 0 || ep.dyingTimer > 0) continue;
+          if (Math.hypot(ep.x, ep.z) < MARBLE_DOME.domeRadius) {
+            ep.hp = Math.max(0, ep.hp - computeCrushDamage(false, ep.hp, dt));
+            if (ep.hp <= 0) {
+              ep.dyingTimer = 1.6;
+              fx?.spawnExplosion(ep.x, ep.y + 0.9, ep.z, 1.25);
+            }
+          }
+        }
+      }
+      for (let pi = 0; pi < patrols.length; pi++) {
+        const ep = patrols[pi];
+        if (ep.respawnTimer > 0 || ep.dyingTimer > 0) continue;
+        const eDeb = debrisDamageSystem.evaluateVehicleHit(ep.x, ep.y + 0.7, ep.z, ep.vx, ep.vy, ep.vz, 2.1);
+        if (eDeb.totalDamage > 0) {
+          applyEnemyHit(ep, ep.x, ep.y + 0.8, ep.z, eDeb.totalDamage * dt * 6.0, 'kinetic', 0, 0);
+        }
+      }
+    }
 
     // ── SLOT 1: VULCAN (Twin alternating barrels, rapid chatter recoil + Layer C haptics) ──
     if (physicsActive && wantsFire && activeWeapon === 'vulcan' && sim.vulcanCd <= 0) {
@@ -2648,6 +2731,22 @@ function SprintOneRig({
           pushCallout(sHit.collapseKind === 'topple' ? 'TOWER TOPPLING' : 'PANCAKE COLLAPSE', 'amber');
         }
       }
+      const flipLaser = computeWeaponFlipBlast({
+        carPos: { x: pos.x, y: pos.y, z: pos.z },
+        carUpDot: chassisUp.y,
+        carRight: { x: chassisRight.x, y: chassisRight.y, z: chassisRight.z },
+        muzzlePos: { x: rgOx, y: rgOy, z: rgOz },
+        hitPoint: { x: laserHit.hitX, y: laserHit.hitY, z: laserHit.hitZ },
+        hitNormal: { x: laserHit.normalX, y: laserHit.normalY, z: laserHit.normalZ },
+        hitDist: Math.hypot(laserHit.hitX - pos.x, laserHit.hitY - pos.y, laserHit.hitZ - pos.z),
+        floorY: 0,
+        weaponKind: 'laser',
+        laserTier: Math.max(1, Math.min(4, tier.tier)) as 1 | 2 | 3 | 4,
+      });
+      if (flipLaser.triggered) {
+        body.applyImpulse({ x: flipLaser.lateralPushX * mass, y: flipLaser.impulseY * mass, z: flipLaser.lateralPushZ * mass }, true);
+        body.applyTorqueImpulse({ x: flipLaser.torquePitch * mass * 0.4, y: 0, z: flipLaser.torqueRoll * mass * 0.4 }, true);
+      }
       if (c > 0.85) {
         highlightReelRecorder.tagEvent('TIER4_BLUE_LASER');
         pushCallout('TIER 4 VORTEX BLAST', 'amber');
@@ -2682,6 +2781,33 @@ function SprintOneRig({
       }
     }
     sim.missileTubeUsed = 6 - rState.ammo;
+    // Drain any queued 25ms staggered Overdrive rockets with individual kicks & exhaust smoke
+    const odQueue = overdriveQueueRef.current;
+    if (odQueue.length > 0) {
+      overdriveElapsedRef.current += dt;
+      while (odQueue.length > 0 && overdriveElapsedRef.current >= odQueue[0].fireAtS) {
+        const item = odQueue.shift()!;
+        const off = ROCKET_TUBE_LOCAL_OFFSETS[item.tube];
+        const m = missilesRef.current[missileCursor.current];
+        missileCursor.current = (missileCursor.current + 1) % MISSILE_POOL;
+        m.active = true; m.isEnemy = false;
+        m.x = pos.x + chassisRight.x * off[0] - chassisFwd.x * 0.95;
+        m.y = pos.y + 1.56 + off[1];
+        m.z = pos.z + chassisRight.z * off[0] - chassisFwd.z * 0.95;
+        m.vx = chassisRight.x * off[0] * 10 + chassisFwd.x * 96;
+        m.vy = 5.2 + off[1] * 6;
+        m.vz = chassisRight.z * off[0] * 10 + chassisFwd.z * 96;
+        m.targetIdx = item.targetIdx;
+        m.targetX = item.targetX; m.targetY = item.targetY; m.targetZ = item.targetZ;
+        m.age = 0; m.life = 2.8;
+        sim.missileRecoil = 1.0;
+        body.applyImpulse({ x: -chassisFwd.x * mass * 1.4, y: -mass * 0.72, z: -chassisFwd.z * mass * 1.4 }, true);
+        fx?.spawnFireSmoke(pos.x - chassisFwd.x * 2.15, pos.y + 1.35, pos.z - chassisFwd.z * 2.15, 5, true);
+        audioEngine.playMissileLaunch();
+        sim.cameraTrauma = Math.min(1, sim.cameraTrauma + 0.24);
+      }
+    }
+
     if (physicsActive && wantsFire && activeWeapon === 'missile') {
       missileHoldSecRef.current += dt;
       const isOverdriveHold = missileHoldSecRef.current >= ROCKET_OVERDRIVE_HOLD_S && rState.ammo > 2;
@@ -2690,46 +2816,63 @@ function SprintOneRig({
       if (salvo.fired) {
         if (isOverdriveHold) {
           missileHoldSecRef.current = 0;
+          overdriveElapsedRef.current = 0;
           pushCallout('OVERDRIVE 6-SALVO', 'amber');
+          const sched = computeOverdriveLaunchSchedule(salvo.tubes);
+          for (let si = 0; si < sched.length; si++) {
+            odQueue.push({
+              tube: sched[si].tube,
+              fireAtS: sched[si].delayS,
+              targetIdx: softLockIdx,
+              targetX: _targetWorld.x,
+              targetY: _targetWorld.y,
+              targetZ: _targetWorld.z,
+            });
+          }
+          sim.fovKick = Math.min(12, sim.fovKick + 6.5);
+          sim.cameraTrauma = Math.min(1, sim.cameraTrauma + ROCKET_OVERDRIVE_TRAUMA * 0.5);
+          if (store.hapticsEnabled && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            try { navigator.vibrate(ROCKET_LAUNCH_HAPTIC_MS); } catch { /* ignore */ }
+          }
+          triggerHaptic('missile-launch', store.hapticsEnabled);
+          highlightReelRecorder.tagEvent('ROCKET_SALVO');
+        } else {
+          for (let si = 0; si < salvo.tubes.length; si++) {
+            const tubeIdx = salvo.tubes[si];
+            const off = ROCKET_TUBE_LOCAL_OFFSETS[tubeIdx];
+            const m = missilesRef.current[missileCursor.current];
+            missileCursor.current = (missileCursor.current + 1) % MISSILE_POOL;
+            m.active = true; m.isEnemy = false;
+            m.x = pos.x + chassisRight.x * off[0] - chassisFwd.x * 0.95;
+            m.y = pos.y + 1.56 + off[1];
+            m.z = pos.z + chassisRight.z * off[0] - chassisFwd.z * 0.95;
+            m.vx = chassisRight.x * off[0] * 10 + chassisFwd.x * 96;
+            m.vy = 5.2 + off[1] * 6;
+            m.vz = chassisRight.z * off[0] * 10 + chassisFwd.z * 96;
+            m.targetIdx = softLockIdx;
+            m.targetX = _targetWorld.x;
+            m.targetY = _targetWorld.y;
+            m.targetZ = _targetWorld.z;
+            m.age = 0;
+            m.life = 2.8;
+          }
+          body.applyImpulse({ x: -chassisFwd.x * mass * 3.8, y: -mass * 2.2, z: -chassisFwd.z * mass * 3.8 }, true);
+          body.applyTorqueImpulse({ x: mass * 2.6, y: 0, z: 0 }, true);
+          recoilChassisPitchRef.current = -0.145;
+          sim.hitstopTimer = Math.max(sim.hitstopTimer, 0.048);
+          sim.traumaBack = Math.min(1.0, sim.traumaBack + 0.36);
+          sim.fovKick = Math.min(12, sim.fovKick + 3.8);
+          if (store.hapticsEnabled && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            try { navigator.vibrate(ROCKET_LAUNCH_HAPTIC_MS); } catch { /* ignore */ }
+          }
+          triggerHaptic('missile-launch', store.hapticsEnabled);
+          fx?.spawnFireSmoke(pos.x - chassisFwd.x * 2.15, pos.y + 1.35, pos.z - chassisFwd.z * 2.15, 8, true);
+          sim.cameraTrauma = Math.min(1, sim.cameraTrauma + ROCKET_LAUNCH_TRAUMA);
+          audioEngine.playMissileLaunch();
+          highlightReelRecorder.tagEvent('ROCKET_SALVO');
         }
         sim.missileCd = salvo.triggeredReload ? 2.4 : 0.52;
         sim.missileRecoil = 1.0;
-        for (let si = 0; si < salvo.tubes.length; si++) {
-          const tubeIdx = salvo.tubes[si];
-          const off = ROCKET_TUBE_LOCAL_OFFSETS[tubeIdx];
-          const m = missilesRef.current[missileCursor.current];
-          missileCursor.current = (missileCursor.current + 1) % MISSILE_POOL;
-          m.active = true; m.isEnemy = false;
-          m.x = pos.x + chassisRight.x * off[0] - chassisFwd.x * 0.95;
-          m.y = pos.y + 1.56 + off[1];
-          m.z = pos.z + chassisRight.z * off[0] - chassisFwd.z * 0.95;
-          // Blazing fast rocket launch velocity straight out of tube (96 m/s initial boost!)
-          m.vx = chassisRight.x * off[0] * 10 + chassisFwd.x * 96;
-          m.vy = 5.2 + off[1] * 6;
-          m.vz = chassisRight.z * off[0] * 10 + chassisFwd.z * 96;
-          m.targetIdx = softLockIdx;
-          m.targetX = _targetWorld.x;
-          m.targetY = _targetWorld.y;
-          m.targetZ = _targetWorld.z;
-          m.age = 0;
-          m.life = 2.8;
-        }
-        // Extreme rear-squat suspension kick + nose pitch-up + overdrive trauma 0.95!
-        const kickMult = isOverdriveHold ? 1.55 : 1.0;
-        body.applyImpulse({ x: -chassisFwd.x * mass * 3.8 * kickMult, y: -mass * 2.2 * kickMult, z: -chassisFwd.z * mass * 3.8 * kickMult }, true);
-        body.applyTorqueImpulse({ x: mass * 2.6 * kickMult, y: 0, z: 0 }, true);
-        recoilChassisPitchRef.current = isOverdriveHold ? -0.22 : -0.145;
-        sim.hitstopTimer = Math.max(sim.hitstopTimer, isOverdriveHold ? 0.068 : 0.048);
-        sim.traumaBack = Math.min(1.0, sim.traumaBack + (isOverdriveHold ? 0.62 : 0.36));
-        sim.fovKick = Math.min(12, sim.fovKick + (isOverdriveHold ? 6.5 : 3.8));
-        if (store.hapticsEnabled && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-          try { navigator.vibrate(ROCKET_LAUNCH_HAPTIC_MS); } catch { /* ignore */ }
-        }
-        triggerHaptic('missile-launch', store.hapticsEnabled);
-        fx?.spawnFireSmoke(pos.x - chassisFwd.x * 2.15, pos.y + 1.35, pos.z - chassisFwd.z * 2.15, isOverdriveHold ? 16 : 8, true);
-        sim.cameraTrauma = Math.min(1, sim.cameraTrauma + (isOverdriveHold ? ROCKET_OVERDRIVE_TRAUMA : ROCKET_LAUNCH_TRAUMA));
-        audioEngine.playMissileLaunch();
-        highlightReelRecorder.tagEvent('ROCKET_SALVO');
       }
     } else {
       missileHoldSecRef.current = 0;
@@ -2949,6 +3092,23 @@ function SprintOneRig({
           }
           audioEngine.playExplosion(true);
           sim.cameraTrauma = Math.min(1, sim.cameraTrauma + (m.isEnemy ? 0.65 : 0.85));
+          if (!m.isEnemy) {
+            const flipM = computeWeaponFlipBlast({
+              carPos: { x: pos.x, y: pos.y, z: pos.z },
+              carUpDot: chassisUp.y,
+              carRight: { x: chassisRight.x, y: chassisRight.y, z: chassisRight.z },
+              muzzlePos: { x: pos.x, y: pos.y + 1.4, z: pos.z },
+              hitPoint: { x: detX, y: Math.max(0, detY), z: detZ },
+              hitNormal: { x: 0, y: 1, z: 0 },
+              hitDist: Math.hypot(detX - pos.x, detY - pos.y, detZ - pos.z),
+              floorY: 0,
+              weaponKind: 'missile',
+            });
+            if (flipM.triggered) {
+              body.applyImpulse({ x: flipM.lateralPushX * mass, y: flipM.impulseY * mass * 0.45, z: flipM.lateralPushZ * mass }, true);
+              body.applyTorqueImpulse({ x: flipM.torquePitch * mass * 0.35, y: 0, z: flipM.torqueRoll * mass * 0.35 }, true);
+            }
+          }
           if (bHit.hit && bHit.buildingId) {
             fx?.damageBuilding(bHit.buildingId, 'blast', detX, Math.max(2.0, detY), detZ);
             const sHit = structuralBridge.api?.hitBuilding(bHit.buildingId, detX, Math.max(2.0, detY), detZ, 'blast', 88);

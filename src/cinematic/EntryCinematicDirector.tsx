@@ -1008,7 +1008,7 @@ export function EntryCinematicDirector({
       />
       <ApexMonumentTitle
         ref={monumentApiRef}
-        visible={stage === 'monument'}
+        visible={stage === 'monument' && gameMode !== 'PORTAL_DEPLOY_TRANSITION'}
         modeRef={monumentModeRef}
         crackProgressRef={crackProgressRef}
         smashElapsedRef={smashElapsedRef}

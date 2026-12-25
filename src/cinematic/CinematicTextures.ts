@@ -364,19 +364,27 @@ function buildStormSkyTex(): THREE.CanvasTexture {
   ctx.fillStyle = sun;
   ctx.fillRect(0, 0, 512, 256);
 
-  // Brooding cloud bands parting around the golden break
-  for (let i = 0; i < 65; i++) {
+  // Soft volumetric radial-gradient cloud puffs (zero hard oval banding!)
+  for (let i = 0; i < 48; i++) {
     const cx = rng() * 512;
     const cy = rng() * 195;
-    const rw = 40 + rng() * 110;
-    const rh = 10 + rng() * 24;
+    const r = 46 + rng() * 88;
     const distSun = Math.hypot(cx - 136, cy - 98);
-    if (distSun < 42) continue;
-    const alpha = 0.14 + rng() * 0.24;
-    ctx.fillStyle = distSun < 120 ? `rgba(212,175,130,${alpha * 0.5})` : `rgba(20,27,38,${alpha})`;
+    if (distSun < 52) continue;
+    const alpha = 0.08 + rng() * 0.14;
+    const colRgb = distSun < 145 ? '224,182,132' : '18,24,36';
+    const puff = ctx.createRadialGradient(cx, cy, 4, cx, cy, r);
+    puff.addColorStop(0.0, `rgba(${colRgb},${alpha})`);
+    puff.addColorStop(0.55, `rgba(${colRgb},${alpha * 0.42})`);
+    puff.addColorStop(1.0, `rgba(${colRgb},0)`);
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(1.9, 0.52);
+    ctx.fillStyle = puff;
     ctx.beginPath();
-    ctx.ellipse(cx, cy, rw, rh, (rng() - 0.5) * 0.12, 0, Math.PI * 2);
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
     ctx.fill();
+    ctx.restore();
   }
 
   const tex = new THREE.CanvasTexture(c);

@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ROCKET_OVERDRIVE_HOLD_S,
+  ROCKET_OVERDRIVE_STAGGER_S,
   ROCKET_OVERDRIVE_TRAUMA,
   ROCKET_RELOAD_TOTAL_S,
   ROCKET_TUBE_LOCAL_OFFSETS,
+  computeOverdriveLaunchSchedule,
   createRocketLauncherState,
   fireAllSixRockets,
   fireRocketSalvo,
@@ -68,4 +70,13 @@ test('sampleReloadArmPose hides when idle and grips fresh rockets during reload 
   assert.equal(pick.holdingRockets, true);
   const ram = sampleReloadArmPose(true, 0.6);
   assert.ok(ram.ramOffsetZ > -0.2);
+});
+
+test('computeOverdriveLaunchSchedule staggers all 6 rockets at 25ms increments', () => {
+  assert.equal(ROCKET_OVERDRIVE_STAGGER_S, 0.025);
+  const sched = computeOverdriveLaunchSchedule([0, 1, 2, 3, 4, 5]);
+  assert.equal(sched.length, 6);
+  assert.ok(Math.abs(sched[0].delayS - 0.0) < 1e-6);
+  assert.ok(Math.abs(sched[1].delayS - 0.025) < 1e-6);
+  assert.ok(Math.abs(sched[5].delayS - 0.125) < 1e-6);
 });
