@@ -1,7 +1,14 @@
 import { create } from 'zustand';
 import { getPlayerStatsForLevel, getXpToNextLevel } from '../engine/combatSystem';
+import type { TimeOfDayMode } from '../engine/dayNightCycle';
 
 export type GamePhase = 'title' | 'playing' | 'paused';
+export type GameMode =
+  | 'ENTRY_CINEMATIC'
+  | 'PORTAL_DEPLOY_TRANSITION'
+  | 'TRANSITION_TO_PLAY'
+  | 'EXPORTING_HIGHLIGHT_REEL'
+  | 'LIVE_GAMEPLAY';
 export type CameraMode = 'chase' | 'far' | 'hood' | 'orbit';
 export type WeatherMode = 'midnight' | 'sunset' | 'overcast' | 'rain';
 export type ControlLayout = 'buttons' | 'slider';
@@ -37,6 +44,8 @@ export interface PerfStats {
   backend: GpuBackendLabel;
 }
 
+export type EnemyClassId = 'scout' | 'rammer' | 'rocketeer' | 'stalker';
+
 export interface ProjectedEnemyHud {
   id: number;
   screenX: number; // 0..1 viewport fraction
@@ -44,6 +53,8 @@ export interface ProjectedEnemyHud {
   hpFrac: number;
   shieldFrac: number;
   label: string;
+  enemyClass: EnemyClassId;
+  accentHex: string;
   isBoss: boolean;
   isLocked: boolean;
   distM: number;
@@ -108,10 +119,15 @@ export interface TelemetrySnapshot {
   shieldBoostActive: boolean;
   repairing: boolean;
 
-  // Sprint 2 weapon & combat juice telemetry
+  // Sprint 2 & Overhaul weapon, stunt & combat juice telemetry
   thermalHeat: number; // 0..1
   thermalOverheated: boolean;
+  laserCharge: number; // 0..1 charge-up for cuboid railgun
+  airtimeSec: number;
+  inLoop: boolean;
   missileCooldown: number; // 0..1 (0 = ready)
+  rocketAmmo: number; // 0..6
+  rocketReloading: boolean;
   shockCooldown: number; // 0..1 (0 = ready)
   hitMarkerSeq: number;
   hitMarkerCrit: boolean;
@@ -119,7 +135,7 @@ export interface TelemetrySnapshot {
   tacticalCallout: TacticalCalloutHud | null;
 
   districtName: string;
-  districtId: 'nexus' | 'shinjuku' | 'foundry' | 'coast';
+  districtId: 'palace' | 'downtown' | 'hospital' | 'university' | 'residential' | 'villas' | 'f1' | 'nexus' | 'shinjuku' | 'foundry' | 'coast';
   playerX: number;
   playerZ: number;
   playerYaw: number;
@@ -136,6 +152,12 @@ export interface TelemetrySnapshot {
   rivals: Array<{ x: number; z: number; yaw: number; isInterceptor: boolean }>;
   crosshairOnEnemy: boolean;
   defeated: boolean;
+  wave: number;
+  hitDirAngle: number; // radians relative to player heading (0 = ahead, PI = behind)
+  hitFlashAlpha: number; // 0..1 directional crimson vignette opacity
+  shieldBreakFlash: number; // 0..1 warning pulse when shield hits 0
+  playerDeadWave: number;
+  playerDeadKills: number;
 }
 
 export interface AlertStripe {
@@ -146,7 +168,17 @@ export interface AlertStripe {
   tone: 'cyan' | 'amber' | 'red';
 }
 
+export interface CinematicTelemetry {
+  t: number;
+  actIndex: number;
+  chapterLabel: string;
+  timeFormatted: string;
+  timeScale: number;
+  bwImpactFlash: boolean;
+}
+
 export interface GameStore {
+  gameMode: GameMode;
   phase: GamePhase;
   cameraMode: CameraMode;
   weather: WeatherMode;
@@ -157,7 +189,9 @@ export interface GameStore {
   garageOpen: boolean;
   photoMode: boolean;
   audioMuted: boolean;
+  hapticsEnabled: boolean;
   autoFire: boolean;
+  timeOfDayMode: TimeOfDayMode;
   portraitDismissed: boolean;
   fallbackAssetsActive: boolean;
   fallbackAssetLabel: string;
@@ -184,8 +218,22 @@ export interface GameStore {
   resetSignal: number;
   threatJumpSignal: number;
   camResetSignal: number;
+  cinematicResetSignal: number;
+  cinematicTelemetry: CinematicTelemetry;
   telemetry: TelemetrySnapshot;
 
+  highlightRecording: boolean;
+  highlightExportProgress: number;
+  portalFlashAlpha: number;
+  portalWarpSpeedLines: number;
+  portalBarSlide: number;
+  portalHudAlpha: number;
+
+  setGameMode: (mode: GameMode) => void;
+  setHighlightRecording: (on: boolean) => void;
+  setHighlightExportProgress: (pct: number) => void;
+  deployFromCinematic: () => void;
+  replayIntroMovie: () => void;
   setPhase: (phase: GamePhase) => void;
   enterHighway: () => void;
   togglePause: () => void;
@@ -201,7 +249,10 @@ export interface GameStore {
   setGarageOpen: (open: boolean) => void;
   setPhotoMode: (open: boolean) => void;
   toggleAudioMuted: () => void;
+  toggleHaptics: () => void;
   toggleAutoFire: () => void;
+  setTimeOfDayMode: (mode: TimeOfDayMode) => void;
+  cycleTimeOfDayMode: () => void;
   setPortraitDismissed: (dismissed: boolean) => void;
   setFallbackAssets: (active: boolean, label?: string) => void;
   setGpuBackend: (backend: GpuBackendLabel) => void;
@@ -267,15 +318,20 @@ export const INITIAL_TELEMETRY: TelemetrySnapshot = {
 
   thermalHeat: 0,
   thermalOverheated: false,
+  laserCharge: 0,
+  airtimeSec: 0,
+  inLoop: false,
   missileCooldown: 0,
+  rocketAmmo: 6,
+  rocketReloading: false,
   shockCooldown: 0,
   hitMarkerSeq: 0,
   hitMarkerCrit: false,
   damagePopups: [],
   tacticalCallout: null,
 
-  districtName: 'Nexus Core Plaza',
-  districtId: 'nexus',
+  districtName: 'Imperial Grand Central Palace',
+  districtId: 'palace',
   playerX: 0,
   playerZ: 0,
   playerYaw: 0,
@@ -292,6 +348,12 @@ export const INITIAL_TELEMETRY: TelemetrySnapshot = {
   rivals: [],
   crosshairOnEnemy: false,
   defeated: false,
+  wave: 1,
+  hitDirAngle: 0,
+  hitFlashAlpha: 0,
+  shieldBreakFlash: 0,
+  playerDeadWave: 1,
+  playerDeadKills: 0,
 };
 
 const isAutoStart =
@@ -305,7 +367,8 @@ const initialThreat = (() => {
 })();
 
 export const useGameStore = create<GameStore>((set, get) => ({
-  phase: isAutoStart ? 'playing' : 'title',
+  gameMode: isAutoStart ? 'LIVE_GAMEPLAY' : 'ENTRY_CINEMATIC',
+  phase: isAutoStart ? 'playing' : 'playing',
   cameraMode: 'chase',
   weather: 'midnight',
   controlLayout: 'buttons',
@@ -315,7 +378,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
   garageOpen: false,
   photoMode: false,
   audioMuted: false,
+  hapticsEnabled: true,
   autoFire: false,
+  timeOfDayMode: 'auto',
   portraitDismissed: false,
   fallbackAssetsActive: false,
   fallbackAssetLabel: 'Procedural assets active',
@@ -347,7 +412,69 @@ export const useGameStore = create<GameStore>((set, get) => ({
   resetSignal: 0,
   threatJumpSignal: 0,
   camResetSignal: 0,
+  cinematicResetSignal: 0,
+  cinematicTelemetry: {
+    t: 0,
+    actIndex: 1,
+    chapterLabel: 'ACT I // DEBRIS MONUMENT — 00:00',
+    timeFormatted: '00:00',
+    timeScale: 1.0,
+    bwImpactFlash: false,
+  },
   telemetry: { ...INITIAL_TELEMETRY, worldLevel: initialThreat, playerLevel: initialThreat },
+
+  highlightRecording: false,
+  highlightExportProgress: 0,
+  portalFlashAlpha: 0,
+  portalWarpSpeedLines: 0,
+  portalBarSlide: 0,
+  portalHudAlpha: 1,
+
+  setGameMode: (gameMode) => set({ gameMode }),
+  setHighlightRecording: (highlightRecording) => set({ highlightRecording }),
+  setHighlightExportProgress: (highlightExportProgress) => set({ highlightExportProgress }),
+
+  deployFromCinematic: () => {
+    const cur = get().gameMode;
+    if (
+      cur === 'LIVE_GAMEPLAY' ||
+      cur === 'PORTAL_DEPLOY_TRANSITION' ||
+      cur === 'TRANSITION_TO_PLAY' ||
+      cur === 'EXPORTING_HIGHLIGHT_REEL'
+    ) {
+      return;
+    }
+    if (typeof document !== 'undefined') {
+      document.body.dataset.state = 'playing';
+      (document.activeElement as HTMLElement | null)?.blur?.();
+    }
+    set({
+      gameMode: 'PORTAL_DEPLOY_TRANSITION',
+      phase: 'playing',
+      garageOpen: false,
+      photoMode: false,
+      defeated: false,
+      alertStripe: null,
+      portalFlashAlpha: 0,
+      portalWarpSpeedLines: 0,
+      portalBarSlide: 0,
+      portalHudAlpha: 0,
+    });
+  },
+
+  replayIntroMovie: () => {
+    if (typeof document !== 'undefined') {
+      document.body.dataset.state = 'cinematic';
+    }
+    set((s) => ({
+      gameMode: 'ENTRY_CINEMATIC',
+      phase: 'playing',
+      garageOpen: false,
+      photoMode: false,
+      defeated: false,
+      cinematicResetSignal: s.cinematicResetSignal + 1,
+    }));
+  },
 
   setPhase: (phase) => {
     if (typeof document !== 'undefined') document.body.dataset.state = phase;
@@ -393,7 +520,14 @@ export const useGameStore = create<GameStore>((set, get) => ({
   setGarageOpen: (open) => set({ garageOpen: open, photoMode: open ? false : get().photoMode }),
   setPhotoMode: (open) => set({ photoMode: open, garageOpen: open ? false : get().garageOpen }),
   toggleAudioMuted: () => set({ audioMuted: !get().audioMuted }),
+  toggleHaptics: () => set({ hapticsEnabled: !get().hapticsEnabled }),
   toggleAutoFire: () => set({ autoFire: !get().autoFire }),
+  setTimeOfDayMode: (timeOfDayMode) => set({ timeOfDayMode }),
+  cycleTimeOfDayMode: () => {
+    const order: TimeOfDayMode[] = ['auto', 'day', 'sunset', 'night'];
+    const cur = get().timeOfDayMode;
+    set({ timeOfDayMode: order[(order.indexOf(cur) + 1) % order.length] });
+  },
   setPortraitDismissed: (portraitDismissed) => set({ portraitDismissed }),
 
   setFallbackAssets: (active, label) =>

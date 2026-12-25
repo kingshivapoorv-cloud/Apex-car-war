@@ -131,11 +131,12 @@ export function stepVehiclePhysics(
   const speedAbs = Math.hypot(state.vx, state.vz);
   const gripMultiplier = isRain ? 0.82 : 1.0; // -18% grip in rain
 
-  // Smooth steering wheel angle up to 28 degrees
-  const steerSpeedFactor = 1.0 - clamp(speedAbs / 115, 0, 0.48);
-  const targetSteer = -input.steer * MAX_STEER_RAD * steerSpeedFactor;
+  // Progressive analog steering curve (gentle center, sharp full lock) + speed-sensitive damping
+  const progSteer = Math.sign(input.steer) * Math.pow(Math.abs(input.steer), 1.45);
+  const steerSpeedFactor = 1.0 - clamp(speedAbs / 108, 0, 0.52);
+  const targetSteer = -progSteer * MAX_STEER_RAD * steerSpeedFactor;
   // Positive yaw rotates +Z toward +X (left in screen-space looking along +Z)
-  state.steeringAngle = lerp(state.steeringAngle, targetSteer, 1 - Math.exp(-11 * dt));
+  state.steeringAngle = lerp(state.steeringAngle, targetSteer, 1 - Math.exp(-12 * dt));
 
   // Nitro boost logic
   const wantsNitro = input.nitro && state.nitro > 0.04 && input.throttle > 0.1 && forwardVel > -1;

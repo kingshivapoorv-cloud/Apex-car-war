@@ -7,6 +7,7 @@ import {
 import { applyCameraSwipeDelta, liveCameraInput, liveTouchInput } from '../scene/WorldScene';
 import { getSharedCityLayout } from '../engine/cityLayout';
 import { audioEngine } from '../engine/audioEngine';
+import { UtilityMenuButton } from './UtilityMenuButton';
 
 const WEATHER_LABELS: Record<WeatherMode, string> = {
   midnight: 'MIDNIGHT',
@@ -17,8 +18,8 @@ const WEATHER_LABELS: Record<WeatherMode, string> = {
 
 const WEAPON_SLOTS: Array<{ id: WeaponSlotId; label: string }> = [
   { id: 'vulcan', label: 'VULCAN' },
-  { id: 'missile', label: 'MISSILE' },
   { id: 'laser', label: 'LASER' },
+  { id: 'missile', label: 'MISSILE' },
   { id: 'shock', label: 'SHOCK' },
 ];
 
@@ -35,6 +36,7 @@ export function GameHUD() {
   const garageOpen = useGameStore((s) => s.garageOpen);
   const photoMode = useGameStore((s) => s.photoMode);
   const audioMuted = useGameStore((s) => s.audioMuted);
+  const hapticsEnabled = useGameStore((s) => s.hapticsEnabled);
   const autoFire = useGameStore((s) => s.autoFire);
   const defeated = useGameStore((s) => s.defeated);
   const alertStripe = useGameStore((s) => s.alertStripe);
@@ -53,9 +55,11 @@ export function GameHUD() {
   const setGarageOpen = useGameStore((s) => s.setGarageOpen);
   const setPhotoMode = useGameStore((s) => s.setPhotoMode);
   const toggleAudioMuted = useGameStore((s) => s.toggleAudioMuted);
+  const toggleHaptics = useGameStore((s) => s.toggleHaptics);
   const toggleAutoFire = useGameStore((s) => s.toggleAutoFire);
   const togglePause = useGameStore((s) => s.togglePause);
   const triggerRestart = useGameStore((s) => s.triggerRestart);
+  const replayIntroMovie = useGameStore((s) => s.replayIntroMovie);
   const clearAlert = useGameStore((s) => s.clearAlert);
   const setPerfTelemetryEnabled = useGameStore((s) => s.setPerfTelemetryEnabled);
   const jumpToThreatLevel = useGameStore((s) => s.jumpToThreatLevel);
@@ -70,6 +74,9 @@ export function GameHUD() {
   const shieldBarRef = useRef<HTMLDivElement>(null);
   const nitroBarRef = useRef<HTMLDivElement>(null);
   const districtRef = useRef<HTMLDivElement>(null);
+  const waveBadgeRef = useRef<HTMLDivElement>(null);
+  const hitVignetteRef = useRef<HTMLDivElement>(null);
+  const shieldBreakRef = useRef<HTMLDivElement>(null);
   const radarCanvasRef = useRef<HTMLCanvasElement>(null);
   const markersLayerRef = useRef<HTMLDivElement>(null);
   const damagePopupsLayerRef = useRef<HTMLDivElement>(null);
@@ -86,6 +93,8 @@ export function GameHUD() {
     laser: null,
     shock: null,
   });
+  const laserChargeWrapRef = useRef<HTMLDivElement>(null);
+  const laserChargeBarRef = useRef<HTMLDivElement>(null);
   const perfTextRef = useRef<HTMLDivElement>(null);
   const fireBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -152,6 +161,37 @@ export function GameHUD() {
         nitroBarRef.current.style.width = `${Math.max(0, Math.min(100, t.nitro * 100))}%`;
       }
       if (districtRef.current) districtRef.current.textContent = t.districtName.toUpperCase();
+      if (waveBadgeRef.current) waveBadgeRef.current.textContent = `WAVE ${Math.max(1, t.wave)}`;
+
+      // Directional crimson hit vignette (zero backdrop-filter)
+      const hv = hitVignetteRef.current;
+      if (hv) {
+        const a = t.hitFlashAlpha;
+        if (a > 0.01) {
+          const gx = (50 + Math.sin(t.hitDirAngle) * 48).toFixed(0);
+          const gy = (50 - Math.cos(t.hitDirAngle) * 48).toFixed(0);
+          const edgeA = Math.min(0.68, a * 0.65).toFixed(2);
+          hv.style.opacity = '1';
+          hv.style.background = `radial-gradient(circle at ${gx}% ${gy}%, rgba(220,38,38,${edgeA}) 0%, rgba(220,38,38,0) 50%)`;
+        } else {
+          hv.style.opacity = '0';
+        }
+      }
+
+      // Shield-break warning pulse border (zero backdrop-filter)
+      const sb = shieldBreakRef.current;
+      if (sb) {
+        const sf = t.shieldBreakFlash;
+        if (sf > 0.01) {
+          const pulse = 0.55 + 0.45 * Math.sin(now * 0.032);
+          const borderAlpha = Math.min(1, sf * pulse).toFixed(2);
+          sb.style.opacity = '1';
+          sb.style.borderColor = `rgba(255,42,68,${borderAlpha})`;
+          sb.style.background = `radial-gradient(circle at 50% 50%, rgba(255,42,68,0) 56%, rgba(255,42,68,${(sf * 0.16 * pulse).toFixed(2)}) 100%)`;
+        } else {
+          sb.style.opacity = '0';
+        }
+      }
 
       // Upper-center motorsport crosshair color toggle (cyan -> crimson on target)
       const ch = crosshairRef.current;
@@ -216,6 +256,12 @@ export function GameHUD() {
         const readyFrac = Math.max(0, Math.min(1, 1 - t.shockCooldown));
         shockBar.style.width = `${(readyFrac * 100).toFixed(0)}%`;
         shockBar.style.backgroundColor = t.shockCooldown > 0.01 ? '#38BDF8' : '#00E5FF';
+      }
+      if (laserChargeWrapRef.current && laserChargeBarRef.current) {
+        const c = t.laserCharge ?? 0;
+        const show = s.activeWeapon === 'laser' && c > 0.02;
+        laserChargeWrapRef.current.style.opacity = show ? '1' : '0';
+        laserChargeBarRef.current.style.width = `${Math.min(100, c * 100).toFixed(0)}%`;
       }
 
       // Concise 1.5s tactical callout banner (TIRE BURST / GLASS BREACH / BLACKOUT CHAIN / BARREL ROLL KILL)
@@ -339,24 +385,37 @@ export function GameHUD() {
         }
       }
 
-      // Compact diamond enemy markers (Level + thin HP strip only, within 120m)
+      // Color-coded villain class markers with Shield bar above HP bar (within 110m)
       const layer = markersLayerRef.current;
       if (layer) {
         const list = t.projectedEnemies;
         let html = '';
         for (let i = 0; i < list.length; i++) {
           const e = list[i];
-          if (e.distM > 120) continue;
+          if (e.distM > 110) continue;
           const lx = (e.screenX * 100).toFixed(2);
           const ly = (e.screenY * 100).toFixed(2);
           const hpW = Math.max(0, Math.min(100, e.hpFrac * 100)).toFixed(0);
+          const shW = Math.max(0, Math.min(100, (e.shieldFrac ?? 0) * 100)).toFixed(0);
           const isHot = e.isLocked;
-          const diamondCol = isHot ? '#FF2A44' : 'rgba(255, 68, 92, 0.92)';
-          const barW = e.isBoss ? 44 : 32;
-          html += `<div style="position:absolute;left:${lx}%;top:${ly}%;transform:translate(-50%,-100%);pointer-events:none;display:flex;flex-direction:column;align-items:center;gap:2px;">`;
-          html += `<span style="font-family:'JetBrains Mono',monospace;font-size:8px;letter-spacing:0.08em;color:${isHot ? '#FF6B81' : '#F8FAFC'};background:rgba(7,10,15,0.78);padding:0 3px;line-height:11px;border:1px solid ${isHot ? 'rgba(255,42,68,0.65)' : 'rgba(255,255,255,0.16)'};white-space:nowrap;">${e.label}</span>`;
-          html += `<div style="width:${barW}px;height:3px;background:rgba(7,10,15,0.88);border:1px solid rgba(255,255,255,0.18);"><div style="height:100%;width:${hpW}%;background:${diamondCol};"></div></div>`;
-          html += `<div style="width:7px;height:7px;border:1.5px solid ${diamondCol};transform:rotate(45deg);margin-top:1px;"></div>`;
+          const accent = e.accentHex || '#FF3D5A';
+          const barCol = isHot ? '#FF2A44' : accent;
+          const barW = e.isBoss || e.enemyClass === 'stalker' ? 48 : e.enemyClass === 'rammer' ? 40 : 34;
+          let iconHtml = '';
+          if (e.enemyClass === 'rammer') {
+            iconHtml = `<div style="width:9px;height:9px;border:2px solid ${barCol};background:rgba(7,10,15,0.6);margin-top:1px;"></div>`;
+          } else if (e.enemyClass === 'rocketeer') {
+            iconHtml = `<svg viewBox="0 0 12 10" width="10" height="9" style="margin-top:1px;"><polygon points="6,1 11,9 1,9" fill="rgba(7,10,15,0.6)" stroke="${barCol}" stroke-width="1.6"/></svg>`;
+          } else if (e.enemyClass === 'stalker') {
+            iconHtml = `<svg viewBox="0 0 14 14" width="12" height="12" style="margin-top:1px;"><polygon points="7,1 13,7 7,13 1,7" fill="rgba(7,10,15,0.65)" stroke="${barCol}" stroke-width="1.6"/><polygon points="7,4 10,7 7,10 4,7" fill="${barCol}"/></svg>`;
+          } else {
+            iconHtml = `<div style="width:7px;height:7px;border:1.5px solid ${barCol};transform:rotate(45deg);margin-top:2px;"></div>`;
+          }
+          html += `<div style="position:absolute;left:${lx}%;top:${ly}%;transform:translate(-50%,-100%);pointer-events:none;display:flex;flex-direction:column;align-items:center;gap:1.5px;">`;
+          html += `<span style="font-family:'JetBrains Mono',monospace;font-size:8px;letter-spacing:0.08em;color:${isHot ? '#FFFFFF' : accent};background:rgba(7,10,15,0.82);padding:0 3px;line-height:11px;border:1px solid ${isHot ? '#FF2A44' : accent};white-space:nowrap;">${e.label}</span>`;
+          html += `<div style="width:${barW}px;height:2px;background:rgba(7,10,15,0.9);border:1px solid rgba(56,189,248,0.28);"><div style="height:100%;width:${shW}%;background:#38BDF8;"></div></div>`;
+          html += `<div style="width:${barW}px;height:3px;background:rgba(7,10,15,0.92);border:1px solid rgba(255,255,255,0.2);"><div style="height:100%;width:${hpW}%;background:${barCol};"></div></div>`;
+          html += iconHtml;
           html += `</div>`;
         }
         layer.innerHTML = html;
@@ -486,7 +545,23 @@ export function GameHUD() {
 
   return (
     <>
-      {/* Projected Compact Diamond Enemy Markers */}
+      {/* Directional Crimson Hit Vignette & Shield-Break Pulse (zero backdrop-filter) */}
+      {showDrivingHud && (
+        <>
+          <div
+            ref={hitVignetteRef}
+            className="fixed inset-0 z-12 pointer-events-none"
+            style={{ opacity: 0, transition: 'opacity 60ms linear' }}
+          />
+          <div
+            ref={shieldBreakRef}
+            className="fixed inset-0 z-12 pointer-events-none border-[3px]"
+            style={{ opacity: 0, borderColor: 'rgba(255,42,68,0)' }}
+          />
+        </>
+      )}
+
+      {/* Projected Color-Coded Enemy Class Markers */}
       {showDrivingHud && (
         <div
           ref={markersLayerRef}
@@ -659,6 +734,28 @@ export function GameHUD() {
               className="font-display italic font-bold text-xs tracking-[0.16em] uppercase"
             />
           </div>
+          {/* Compact Railgun Charge Bar below crosshair (zero backdrop-filter) */}
+          <div
+            ref={laserChargeWrapRef}
+            className="absolute pointer-events-none"
+            style={{
+              left: 0,
+              top: '28px',
+              transform: 'translate(-50%, 0)',
+              width: '74px',
+              height: '5px',
+              backgroundColor: 'rgba(7, 10, 15, 0.9)',
+              border: '1px solid rgba(255, 138, 42, 0.72)',
+              opacity: 0,
+              transition: 'opacity 60ms linear',
+            }}
+          >
+            <div
+              ref={laserChargeBarRef}
+              className="h-full bg-[#FF6B1A]"
+              style={{ width: '0%' }}
+            />
+          </div>
         </div>
       )}
 
@@ -731,20 +828,28 @@ export function GameHUD() {
             {/* Top-Left: Open-City Radar Minimap + District Name underneath */}
             <div className="flex flex-col gap-1">
               {showDrivingHud && (
-                <div className="hud-surface chamfer-sm p-1 overflow-hidden">
-                  <canvas
-                    ref={radarCanvasRef}
-                    width={108}
-                    height={84}
-                    className="block w-[92px] h-[72px] sm:w-[116px] sm:h-[90px]"
-                  />
-                  <div
-                    ref={districtRef}
-                    className="hud-label text-[9px] tracking-[0.14em] text-[#00E5FF] text-center pt-1 pb-0.5 truncate max-w-[92px] sm:max-w-[116px]"
-                  >
-                    CENTRAL NEXUS
+                <>
+                  <div className="hud-surface chamfer-sm p-1 overflow-hidden">
+                    <canvas
+                      ref={radarCanvasRef}
+                      width={108}
+                      height={84}
+                      className="block w-[92px] h-[72px] sm:w-[116px] sm:h-[90px]"
+                    />
+                    <div
+                      ref={districtRef}
+                      className="hud-label text-[9px] tracking-[0.14em] text-[#00E5FF] text-center pt-1 pb-0.5 truncate max-w-[92px] sm:max-w-[116px]"
+                    >
+                      CENTRAL NEXUS
+                    </div>
                   </div>
-                </div>
+                  <div
+                    ref={waveBadgeRef}
+                    className="hud-surface chamfer-sm px-2 py-0.5 text-[9px] font-mono-num font-bold tracking-[0.14em] text-[#F8FAFC] text-center border-white/15"
+                  >
+                    WAVE 1
+                  </div>
+                </>
               )}
               {fallbackAssetsActive && (
                 <div className="hud-surface chamfer-sm px-2 py-0.5 text-[9px] font-mono-num text-[#F59E0B] max-w-[180px] truncate">
@@ -839,32 +944,13 @@ export function GameHUD() {
                   <circle cx="12" cy="12" r="3" />
                 </svg>
               </button>
-              <button
-                type="button"
-                onClick={toggleAudioMuted}
-                title="Mute Audio"
-                aria-label="Toggle Mute"
-                className="hud-surface chamfer-sm w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center text-[#F8FAFC] hover:border-[#00E5FF]/60 cursor-pointer"
-              >
-                <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="1.8">
-                  <path d="M11 5L6 9H3v6h3l5 4z" />
-                  {audioMuted ? <path d="M22 9l-6 6M16 9l6 6" /> : <path d="M15.5 8.5a5 5 0 0 1 0 7" />}
-                </svg>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
+              <UtilityMenuButton
+                variant="hud"
+                onOpenPause={() => {
                   setPauseTab('main');
                   togglePause();
                 }}
-                title="Pause / Settings"
-                aria-label="Pause"
-                className="hud-surface chamfer-sm w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center text-[#F8FAFC] hover:border-[#00E5FF]/60 cursor-pointer"
-              >
-                <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2">
-                  <path d="M8 5v14M16 5v14" />
-                </svg>
-              </button>
+              />
             </div>
           </div>
 
@@ -968,7 +1054,7 @@ export function GameHUD() {
 
               {/* Right Thumb Zone: 4-Slot Weapon Selector + Arc Utility Buttons + Drag-Sensitive FIRE */}
               <div className="pointer-events-auto flex flex-col items-end gap-2">
-                {/* 4-Slot Weapon Selector Strip (VULCAN / MISSILE / LASER / SHOCK) + Thermal Overheat & Cooldown Strips */}
+                {/* 4-Slot Weapon Selector Strip (VULCAN / LASER / MISSILE / SHOCK) + Thermal Overheat & Cooldown Strips */}
                 <div className="flex items-center gap-1">
                   {WEAPON_SLOTS.map((w) => {
                     const selected = activeWeapon === w.id;
@@ -1076,26 +1162,6 @@ export function GameHUD() {
                       type="button"
                       onPointerDown={() => {
                         audioEngine.unlock();
-                        liveTouchInput.handbrake = true;
-                      }}
-                      onPointerUp={() => {
-                        liveTouchInput.handbrake = false;
-                      }}
-                      onPointerLeave={() => {
-                        liveTouchInput.handbrake = false;
-                      }}
-                      onPointerCancel={() => {
-                        liveTouchInput.handbrake = false;
-                      }}
-                      aria-label="Drift"
-                      className="hud-surface chamfer-sm px-2.5 h-10 flex items-center justify-center font-mono-num text-[9px] font-bold tracking-[0.08em] text-[#38BDF8] active:border-[#38BDF8] cursor-pointer"
-                    >
-                      DRIFT
-                    </button>
-                    <button
-                      type="button"
-                      onPointerDown={() => {
-                        audioEngine.unlock();
                         liveTouchInput.nitro = true;
                       }}
                       onPointerUp={() => {
@@ -1108,7 +1174,7 @@ export function GameHUD() {
                         liveTouchInput.nitro = false;
                       }}
                       aria-label="Boost"
-                      className="hud-surface chamfer-sm px-2.5 h-10 flex items-center justify-center font-mono-num text-[9px] font-bold tracking-[0.08em] text-[#FACC15] active:border-[#FACC15] cursor-pointer"
+                      className="hud-surface chamfer-sm px-2.5 h-10 col-span-2 flex items-center justify-center font-mono-num text-[10px] font-bold tracking-[0.12em] text-[#FACC15] active:border-[#FACC15] cursor-pointer"
                     >
                       BOOST
                     </button>
@@ -1148,25 +1214,34 @@ export function GameHUD() {
       )}
 
       {/* Defeated Respawn Overlay */}
-      {defeated && phase === 'playing' && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60">
-          <div className="hud-surface chamfer-sm p-6 text-center max-w-sm border-[#FF2A44]/70">
-            <div className="hud-label text-[10px] tracking-[0.24em] text-[#FF4D6A]">
-              Chassis Destroyed
+      {defeated && phase === 'playing' && (() => {
+        const dt = useGameStore.getState().telemetry;
+        const deadWave = Math.max(1, dt.playerDeadWave || dt.wave || 1);
+        const deadKills = Math.max(0, dt.playerDeadKills || dt.kills || 0);
+        return (
+          <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/72">
+            <div className="hud-surface chamfer-sm p-6 text-center max-w-sm border-[#FF2A44]/80">
+              <div className="hud-label text-[10px] tracking-[0.24em] text-[#FF4D6A]">
+                Combat Terminated
+              </div>
+              <div className="font-display italic font-bold text-2xl sm:text-3xl text-[#F8FAFC] mt-1">
+                CHASSIS DESTROYED
+              </div>
+              <div className="mt-3 px-3 py-2 border border-white/15 bg-black/50 font-mono-num text-xs tracking-[0.12em] text-[#E2E8F0]">
+                SURVIVED WAVE <span className="text-[#00E5FF] font-bold">{deadWave}</span> / KILLS{' '}
+                <span className="text-[#FF4D6A] font-bold">{deadKills}</span>
+              </div>
+              <button
+                type="button"
+                onClick={triggerRestart}
+                className="mt-5 chamfer-cta px-8 py-3 bg-[#F8FAFC] text-[#080B10] font-display italic font-bold uppercase tracking-[0.12em] hover:bg-[#00E5FF] cursor-pointer"
+              >
+                Redeploy
+              </button>
             </div>
-            <div className="font-display italic font-bold text-3xl text-[#F8FAFC] mt-1">
-              OVERWHELMED
-            </div>
-            <button
-              type="button"
-              onClick={triggerRestart}
-              className="mt-5 chamfer-cta px-7 py-3 bg-[#F8FAFC] text-[#080B10] font-display italic font-bold uppercase tracking-[0.12em] hover:bg-[#00E5FF] cursor-pointer"
-            >
-              Redeploy
-            </button>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Pause Modal + Control Mode + Perf Telemetry + Threat Selector */}
       {phase === 'paused' && (
@@ -1271,6 +1346,14 @@ export function GameHUD() {
                     Restart
                   </button>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={replayIntroMovie}
+                  className="w-full chamfer-sm py-2 border border-[#FF6B1A]/60 bg-[#FF6B1A]/12 font-mono-num text-[11px] font-bold tracking-[0.14em] text-[#FDBA74] hover:bg-[#FF6B1A]/25 cursor-pointer"
+                >
+                  REPLAY INTRO MOVIE
+                </button>
               </div>
             ) : (
               <div className="flex flex-col gap-3">
@@ -1344,6 +1427,23 @@ export function GameHUD() {
                     type="checkbox"
                     checked={autoFire}
                     onChange={toggleAutoFire}
+                    className="w-4 h-4 accent-[#00E5FF]"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between border border-white/12 p-3 bg-black/25 cursor-pointer">
+                  <div>
+                    <div className="hud-label text-[10px] tracking-[0.16em] text-[#F8FAFC]">
+                      Haptics Vibration
+                    </div>
+                    <div className="text-[10px] text-[#94A3B8]">
+                      Android tactile recoil, blasts &amp; stunt landings
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={hapticsEnabled}
+                    onChange={toggleHaptics}
                     className="w-4 h-4 accent-[#00E5FF]"
                   />
                 </label>

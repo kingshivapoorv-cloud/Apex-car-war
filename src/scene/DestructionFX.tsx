@@ -19,6 +19,7 @@ import {
   getGlassBreachDecalTexture,
   getMoltenScorchDecalTexture,
 } from '../engine/cityTextures';
+import { getCinematicTextures } from '../cinematic/CinematicTextures';
 
 export interface LightningArcRequest {
   x0: number;
@@ -35,7 +36,9 @@ export interface DestructionApi {
   spawnGlassBurst: (x: number, y: number, z: number, nx: number, nz: number, count?: number) => void;
   spawnSparks: (x: number, y: number, z: number, nx: number, ny: number, nz: number, count?: number, colorHex?: number, speed?: number) => void;
   spawnFireSmoke: (x: number, y: number, z: number, count?: number, includeSmoke?: boolean) => void;
+  spawnMarbleDust: (x: number, y: number, z: number, count?: number) => void;
   spawnShockwave: (x: number, y: number, z: number, maxRadius: number) => void;
+  spawnExplosion: (x: number, y: number, z: number, scale?: number) => void;
   spawnDebris: (x: number, y: number, z: number, vx: number, vy: number, vz: number, sx: number, sy: number, sz: number, colorHex: string) => void;
   spawnCarPart: (x: number, y: number, z: number, vx: number, vy: number, vz: number, zone: CarDetachZone, colorHex: string) => void;
   damageBuilding: (
@@ -54,11 +57,12 @@ export interface DestructionApi {
 }
 
 const GLASS_POOL = 192;
-const SPARK_POOL = 280;
-const FIRE_POOL = 180;
-const SHOCKWAVE_POOL = 8;
-const CORE_POOL = 10;
-const LIGHTNING_MAX_SEGS = 128;
+const SPARK_POOL = 320;
+const FIRE_POOL = 240;
+const SHOCKWAVE_POOL = 12;
+const EXP_POOL = 12;
+const CORE_POOL = 12;
+const LIGHTNING_MAX_SEGS = 160;
 
 interface GlassParticle {
   active: boolean;
@@ -95,6 +99,15 @@ interface ShockwaveState {
   age: number;
   dur: number;
   maxRadius: number;
+}
+
+interface ExplosionState {
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  age: number;
+  scale: number;
 }
 
 interface BuildingDamageSlot {
@@ -154,21 +167,58 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
   const _dir = useMemo(() => new THREE.Vector3(), []);
   const _col = useMemo(() => new THREE.Color(), []);
 
-  // InstancedMesh refs
+  // InstancedMesh refs + Soft Billboard Sprite VFX pools (ZERO flat orange octagons/icosahedrons!)
   const glassMeshRef = useRef<THREE.InstancedMesh>(null);
   const sparkMeshRef = useRef<THREE.InstancedMesh>(null);
-  const fireMeshRef = useRef<THREE.InstancedMesh>(null);
+  const fireSpriteRefs = useRef<Array<THREE.Sprite | null>>([]);
+  const smokeSpriteRefs = useRef<Array<THREE.Sprite | null>>([]);
   const shockRefs = useRef<Array<THREE.Mesh | null>>([]);
+  const expCoreRefs = useRef<Array<THREE.Sprite | null>>([]);
+  const expFireRefs = useRef<Array<THREE.Sprite | null>>([]);
+  const expOuterRefs = useRef<Array<THREE.Sprite | null>>([]);
+  const expRingRefs = useRef<Array<THREE.Mesh | null>>([]);
   const coreRefs = useRef<Array<THREE.Mesh | null>>([]);
   const debrisBodyRefs = useRef<Array<RapierRigidBody | null>>([]);
   const debrisMeshRefs = useRef<Array<THREE.Mesh | null>>([]);
   const bDecalRefs = useRef<Array<THREE.Mesh | null>>([]);
   const bBlackoutRefs = useRef<Array<THREE.Mesh | null>>([]);
 
-  // Continuous Thermal Laser beam meshes
-  const beamCoreRef = useRef<THREE.Mesh>(null);
-  const beamOuterRef = useRef<THREE.Mesh>(null);
+  // Shared beam state no-op compatibility (actual 4-tier vortex beam renders via SharedLaserSystem)
   const beamStateRef = useRef({ active: false, x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0 });
+  const vfxTex = useMemo(() => getCinematicTextures(), []);
+  const spriteMats = useMemo(() => {
+    const fireBill = new THREE.SpriteNodeMaterial();
+    fireBill.map = vfxTex.fireballTex;
+    fireBill.color.set('#ff8b30');
+    fireBill.transparent = true;
+    fireBill.opacity = 0.92;
+    fireBill.depthWrite = false;
+    fireBill.blending = THREE.AdditiveBlending;
+
+    const smokeBill = new THREE.SpriteNodeMaterial();
+    smokeBill.map = vfxTex.smokeTex;
+    smokeBill.color.set('#2a2e38');
+    smokeBill.transparent = true;
+    smokeBill.opacity = 0.68;
+    smokeBill.depthWrite = false;
+
+    const coreBill = new THREE.SpriteNodeMaterial();
+    coreBill.map = vfxTex.sparkTex;
+    coreBill.color.set('#fff4cf');
+    coreBill.transparent = true;
+    coreBill.opacity = 0.98;
+    coreBill.depthWrite = false;
+    coreBill.blending = THREE.AdditiveBlending;
+
+    const outerBill = new THREE.SpriteNodeMaterial();
+    outerBill.map = vfxTex.fireballTex;
+    outerBill.color.set('#d93818');
+    outerBill.transparent = true;
+    outerBill.opacity = 0.66;
+    outerBill.depthWrite = false;
+
+    return { fireBill, smokeBill, coreBill, outerBill };
+  }, [vfxTex]);
 
   // Dynamic Electric Lightning LineSegments refreshing every 35 ms
   const lightningGeo = useMemo(() => {
@@ -230,8 +280,9 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
       lightningGeo.dispose();
       lightningMat.dispose();
       Object.values(decalMats).forEach((m) => m.dispose());
+      Object.values(spriteMats).forEach((m) => m.dispose());
     };
-  }, [lightningGeo, lightningMat, decalMats]);
+  }, [lightningGeo, lightningMat, decalMats, spriteMats]);
 
   // Ring-buffer pools
   const glassPool = useRef<GlassParticle[]>(
@@ -259,6 +310,11 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
     Array.from({ length: SHOCKWAVE_POOL }, () => ({ active: false, x: 0, y: -50, z: 0, age: 0, dur: 0.45, maxRadius: 8 }))
   );
   const shockCursor = useRef(0);
+
+  const expPool = useRef<ExplosionState[]>(
+    Array.from({ length: EXP_POOL }, () => ({ active: false, x: 0, y: -50, z: 0, age: 0, scale: 1 }))
+  );
+  const expCursor = useRef(0);
 
   const corePool = useRef<QuantumCoreState[]>(
     Array.from({ length: CORE_POOL }, () => ({ active: false, x: 0, z: 0, age: 0 }))
@@ -296,9 +352,9 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
         p.vy = 2 + Math.random() * 6;
         p.vz = nz * out + (Math.random() - 0.5) * 6;
         p.rx = Math.random() * 6; p.ry = Math.random() * 6; p.rz = Math.random() * 6;
-        p.rvx = (Math.random() - 0.5) * 14; p.rvy = (Math.random() - 0.5) * 14;
-        p.life = 1.6 + Math.random() * 0.9;
-        p.scale = 0.22 + Math.random() * 0.28;
+        p.rvx = (Math.random() - 0.5) * 18; p.rvy = (Math.random() - 0.5) * 18;
+        p.life = 1.2 + Math.random() * 0.7;
+        p.scale = 0.16 + Math.random() * 0.18;
       }
     };
 
@@ -328,7 +384,7 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
       for (let i = 0; i < count; i++) {
         const p = pool[fireCursor.current];
         fireCursor.current = (fireCursor.current + 1) % FIRE_POOL;
-        const isSmoke = includeSmoke && i % 3 === 0;
+        const isSmoke = includeSmoke && i % 2 === 0;
         p.active = true;
         p.isSmoke = isSmoke;
         p.x = x + (Math.random() - 0.5) * 1.1;
@@ -337,10 +393,31 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
         p.vx = (Math.random() - 0.5) * (isSmoke ? 1.8 : 2.6);
         p.vy = isSmoke ? 3.5 + Math.random() * 3.2 : 2.5 + Math.random() * 4.5;
         p.vz = (Math.random() - 0.5) * (isSmoke ? 1.8 : 2.6);
-        p.maxLife = isSmoke ? 1.4 + Math.random() * 0.8 : 0.45 + Math.random() * 0.45;
+        p.maxLife = isSmoke ? 1.4 + Math.random() * 0.8 : 0.42 + Math.random() * 0.38;
         p.life = p.maxLife;
         p.baseScale = isSmoke ? 0.9 + Math.random() * 0.9 : 0.55 + Math.random() * 0.65;
       }
+    };
+
+    const spawnMarbleDust = (x: number, y: number, z: number, count = 14) => {
+      for (let i = 0; i < count; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const out = 4 + Math.random() * 10;
+        spawnDebris(
+          x + Math.cos(ang) * 0.8,
+          Math.max(0.8, y) + Math.random() * 4.5,
+          z + Math.sin(ang) * 0.8,
+          Math.cos(ang) * out,
+          3.5 + Math.random() * 7.5,
+          Math.sin(ang) * out,
+          0.42 + Math.random() * 0.45,
+          0.35 + Math.random() * 0.4,
+          0.42 + Math.random() * 0.45,
+          i % 3 === 0 ? '#d4a84f' : '#e8e0d0'
+        );
+      }
+      spawnSparks(x, y + 1.5, z, 0, 0.8, 0, 14, 0xfde68a, 9);
+      spawnFireSmoke(x, y + 1.2, z, 8, true);
     };
 
     const spawnShockwave = (x: number, y: number, z: number, maxRadius: number) => {
@@ -349,8 +426,63 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
       sw.active = true;
       sw.x = x; sw.y = y; sw.z = z;
       sw.age = 0;
-      sw.dur = 0.42;
+      sw.dur = 0.48;
       sw.maxRadius = maxRadius;
+    };
+
+    const spawnExplosion = (x: number, y: number, z: number, scale = 1.0) => {
+      // Layer 1+2+4 handled by dedicated 5-layer explosion pool meshes (12-slot ring buffer)
+      const ex = expPool.current[expCursor.current];
+      expCursor.current = (expCursor.current + 1) % EXP_POOL;
+      ex.active = true;
+      ex.x = x;
+      ex.y = Math.max(0.55, y);
+      ex.z = z;
+      ex.age = 0;
+      ex.scale = scale;
+
+      // Layer 1: 140 ms bright warm-white PointLight flash
+      triggerExplosionFlash(x, Math.max(0.8, y), z);
+
+      // Layer 3: rising dark charcoal smoke billows (2.2s life) + fiery ember puffs
+      const pool = firePool.current;
+      const puffCount = Math.round(14 + scale * 8);
+      for (let i = 0; i < puffCount; i++) {
+        const p = pool[fireCursor.current];
+        fireCursor.current = (fireCursor.current + 1) % FIRE_POOL;
+        const isSmoke = i >= 6;
+        p.active = true;
+        p.isSmoke = isSmoke;
+        p.x = x + (Math.random() - 0.5) * 1.8 * scale;
+        p.y = Math.max(0.4, y) + Math.random() * 0.9 * scale;
+        p.z = z + (Math.random() - 0.5) * 1.8 * scale;
+        p.vx = (Math.random() - 0.5) * (isSmoke ? 3.2 : 6.0) * scale;
+        p.vy = (isSmoke ? 3.8 + Math.random() * 4.5 : 3.0 + Math.random() * 5.2) * scale;
+        p.vz = (Math.random() - 0.5) * (isSmoke ? 3.2 : 6.0) * scale;
+        p.maxLife = isSmoke ? 1.85 + Math.random() * 0.55 : 0.35 + Math.random() * 0.35;
+        p.life = p.maxLife;
+        p.baseScale = (isSmoke ? 1.35 + Math.random() * 1.05 : 0.8 + Math.random() * 0.7) * scale;
+      }
+
+      // Layer 5: 12-16 spinning debris chunks + hot orange spark trails
+      spawnSparks(x, Math.max(0.5, y), z, 0, 0.9, 0, Math.round(20 + scale * 10), 0xffa73b, 14 * scale);
+      const debrisCount = Math.round(4 + scale * 2);
+      for (let i = 0; i < debrisCount; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const out = (6 + Math.random() * 12) * scale;
+        spawnDebris(
+          x + Math.cos(ang) * 0.6,
+          Math.max(0.6, y) + Math.random() * 0.8,
+          z + Math.sin(ang) * 0.6,
+          Math.cos(ang) * out,
+          5.5 + Math.random() * 9.0,
+          Math.sin(ang) * out,
+          0.26 + Math.random() * 0.32,
+          0.18 + Math.random() * 0.24,
+          0.26 + Math.random() * 0.32,
+          i % 2 === 0 ? '#1e2430' : '#4a3728'
+        );
+      }
     };
 
     const spawnDebris = (
@@ -436,10 +568,10 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
       if (kind === 'glass') {
         spawnGlassBurst(face.faceX, clampedY, face.faceZ, face.nx, face.nz, 24);
       } else if (kind === 'blast') {
-        spawnGlassBurst(face.faceX, clampedY, face.faceZ, face.nx, face.nz, 20);
-        spawnFireSmoke(face.faceX + face.nx * 0.6, clampedY, face.faceZ + face.nz * 0.6, 14, true);
-        // 8 pooled dynamic Rapier concrete rubble chunks blasted outward into the street
-        for (let i = 0; i < 8; i++) {
+        spawnGlassBurst(face.faceX, clampedY, face.faceZ, face.nx, face.nz, 18);
+        spawnExplosion(face.faceX + face.nx * 0.8, clampedY, face.faceZ + face.nz * 0.8, 0.9);
+        // Pooled concrete rubble chunks blasted outward into the street
+        for (let i = 0; i < 6; i++) {
           const out = 6 + Math.random() * 11;
           spawnDebris(
             face.faceX + face.nx * (0.8 + Math.random() * 0.6),
@@ -510,16 +642,16 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
 
     const triggerExplosionFlash = (x: number, y: number, z: number) => {
       if (blastLightRef.current) {
-        blastLightRef.current.position.set(x, y + 1.4, z);
-        blastLightRef.current.intensity = 42;
+        blastLightRef.current.position.set(x, y + 1.6, z);
+        blastLightRef.current.intensity = 55;
       }
-      blastLightTimer.current = 0.15; // exact 150ms bright orange flash
+      blastLightTimer.current = 0.14; // exact 140ms bright warm-white flash
     };
 
     const triggerMuzzleFlashLight = (x: number, y: number, z: number) => {
       if (muzzleLightRef.current) {
         muzzleLightRef.current.position.set(x, y + 0.5, z);
-        muzzleLightRef.current.intensity = 14;
+        muzzleLightRef.current.intensity = 16;
       }
       muzzleLightTimer.current = 0.04; // exact 40ms warm flash
     };
@@ -528,7 +660,9 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
       spawnGlassBurst,
       spawnSparks,
       spawnFireSmoke,
+      spawnMarbleDust,
       spawnShockwave,
+      spawnExplosion,
       spawnDebris,
       spawnCarPart,
       damageBuilding,
@@ -587,7 +721,7 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
         _euler.set(p.rx, p.ry, p.rz);
         _quat.setFromEuler(_euler);
         const s = p.scale * Math.min(1, p.life * 2.5);
-        _scale.set(s, s, s * 0.25);
+        _scale.set(s, s, s);
         _m4.compose(_pos, _quat, _scale);
         gMesh.setMatrixAt(i, _m4);
       }
@@ -625,39 +759,44 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
       if (sMesh.instanceColor) sMesh.instanceColor.needsUpdate = true;
     }
 
-    // ── Fire Flames & Dark Smoke Plumes ──
-    const fMesh = fireMeshRef.current;
-    if (fMesh) {
-      const pool = firePool.current;
-      for (let i = 0; i < FIRE_POOL; i++) {
-        const p = pool[i];
-        if (!p.active) {
-          _pos.set(0, -100, 0); _scale.setScalar(0.001); _quat.identity();
-          _m4.compose(_pos, _quat, _scale); fMesh.setMatrixAt(i, _m4);
-          continue;
+    // ── Split Soft Billboard Sprite Fire Flames & Dark Charcoal Smoke Billows (ZERO flat white/orange polygons!) ──
+    const pool = firePool.current;
+    let fireIdx = 0;
+    let smokeIdx = 0;
+    for (let i = 0; i < FIRE_POOL; i++) {
+      const p = pool[i];
+      if (!p.active) continue;
+      p.life -= dt;
+      if (p.life <= 0) { p.active = false; continue; }
+      p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+      const frac = 1 - p.life / p.maxLife;
+      if (p.isSmoke) {
+        const sp = smokeSpriteRefs.current[smokeIdx++];
+        if (sp) {
+          const s = p.baseScale * (1.2 + frac * 2.5) * (1 - frac * 0.3);
+          sp.visible = true;
+          sp.position.set(p.x, p.y, p.z);
+          sp.scale.set(s, s, 1);
         }
-        p.life -= dt;
-        if (p.life <= 0) { p.active = false; continue; }
-        p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
-        const frac = 1 - p.life / p.maxLife;
-        const s = p.isSmoke
-          ? p.baseScale * (0.7 + frac * 1.4) * (1 - frac * 0.5)
-          : p.baseScale * (1 - frac * 0.72);
-        _pos.set(p.x, p.y, p.z);
-        _quat.identity();
-        _scale.setScalar(Math.max(0.01, s));
-        _m4.compose(_pos, _quat, _scale);
-        fMesh.setMatrixAt(i, _m4);
-        if (p.isSmoke) {
-          _col.setRGB(0.14, 0.14, 0.16);
-        } else {
-          _col.setRGB(2.0, 0.55 + (1 - frac) * 0.9, 0.08 + (1 - frac) * 0.28);
+      } else {
+        const sp = fireSpriteRefs.current[fireIdx++];
+        if (sp) {
+          const s = p.baseScale * (1.45 - frac * 0.72);
+          sp.visible = true;
+          sp.position.set(p.x, p.y, p.z);
+          sp.scale.set(s, s, 1);
         }
-        fMesh.setColorAt(i, _col);
       }
-      fMesh.instanceMatrix.needsUpdate = true;
-      if (fMesh.instanceColor) fMesh.instanceColor.needsUpdate = true;
     }
+    for (let i = fireIdx; i < FIRE_POOL; i++) {
+      const sp = fireSpriteRefs.current[i];
+      if (sp) sp.visible = false;
+    }
+    for (let i = smokeIdx; i < FIRE_POOL; i++) {
+      const sp = smokeSpriteRefs.current[i];
+      if (sp) sp.visible = false;
+    }
+    void _col;
 
     // ── Expanding Fiery Shockwave Spheres ──
     for (let i = 0; i < SHOCKWAVE_POOL; i++) {
@@ -672,31 +811,86 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
       m.position.set(sw.x, sw.y, sw.z);
       m.scale.setScalar(0.5 + p * sw.maxRadius);
       const mat = m.material as THREE.MeshBasicNodeMaterial;
-      mat.opacity = (1 - p) * 0.78;
+      mat.opacity = (1 - p) * 0.55;
     }
 
-    // ── Continuous Thermal Laser Beam ──
-    const bs = beamStateRef.current;
-    if (beamCoreRef.current && beamOuterRef.current) {
-      beamCoreRef.current.visible = bs.active;
-      beamOuterRef.current.visible = bs.active;
-      if (bs.active) {
-        const dx = bs.x1 - bs.x0;
-        const dy = bs.y1 - bs.y0;
-        const dz = bs.z1 - bs.z0;
-        const len = Math.max(0.2, Math.hypot(dx, dy, dz));
-        _pos.set((bs.x0 + bs.x1) * 0.5, (bs.y0 + bs.y1) * 0.5, (bs.z0 + bs.z1) * 0.5);
-        _dir.set(dx / len, dy / len, dz / len);
-        _quat.setFromUnitVectors(THREE.Object3D.DEFAULT_UP, _dir);
-        const pulse = 0.88 + Math.sin(performance.now() * 0.06) * 0.24;
-        beamCoreRef.current.position.copy(_pos);
-        beamCoreRef.current.quaternion.copy(_quat);
-        beamCoreRef.current.scale.set(0.08 * pulse, len, 0.08 * pulse);
-        beamOuterRef.current.position.copy(_pos);
-        beamOuterRef.current.quaternion.copy(_quat);
-        beamOuterRef.current.scale.set(0.24 * pulse, len, 0.24 * pulse);
+    // ── 12-Slot 5-Layer Multi-Stage Explosions (Core Flash, Fireball, Crimson Shell, Ground Ring) ──
+    for (let i = 0; i < EXP_POOL; i++) {
+      const ex = expPool.current[i];
+      const core = expCoreRefs.current[i];
+      const fire = expFireRefs.current[i];
+      const outer = expOuterRefs.current[i];
+      const ring = expRingRefs.current[i];
+      if (!ex.active) {
+        if (core) core.visible = false;
+        if (fire) fire.visible = false;
+        if (outer) outer.visible = false;
+        if (ring) ring.visible = false;
+        continue;
+      }
+      ex.age += dt;
+      if (ex.age >= 0.95) {
+        ex.active = false;
+        if (core) core.visible = false;
+        if (fire) fire.visible = false;
+        if (outer) outer.visible = false;
+        if (ring) ring.visible = false;
+        continue;
+      }
+
+      // Layer 1: Bright warm-white soft flash sprite (0 -> 0.14s)
+      if (core) {
+        if (ex.age < 0.14) {
+          const cf = ex.age / 0.14;
+          core.visible = true;
+          core.position.set(ex.x, ex.y + 0.35, ex.z);
+          const cs = (3.4 + cf * 5.2) * ex.scale;
+          core.scale.set(cs, cs, 1);
+        } else {
+          core.visible = false;
+        }
+      }
+
+      // Layer 2a: Soft billboard fiery orange fireball sprite (0.0 -> 0.68s)
+      if (fire) {
+        if (ex.age < 0.68) {
+          const ff = ex.age / 0.68;
+          const rad = (ex.age < 0.12 ? 2.4 + (ex.age / 0.12) * 5.4 : 7.8 + (ff - 0.17) * 3.6) * ex.scale;
+          fire.visible = true;
+          fire.position.set(ex.x, ex.y + ff * 1.9 * ex.scale, ex.z);
+          fire.scale.set(rad, rad, 1);
+        } else {
+          fire.visible = false;
+        }
+      }
+
+      // Layer 2b: Crimson billowing soft outer fire sprite
+      if (outer) {
+        if (ex.age < 0.85) {
+          const of = ex.age / 0.85;
+          outer.visible = true;
+          outer.position.set(ex.x, ex.y + of * 2.8 * ex.scale, ex.z);
+          const os = (3.2 + Math.pow(of, 0.55) * 6.8) * ex.scale;
+          outer.scale.set(os, os, 1);
+        } else {
+          outer.visible = false;
+        }
+      }
+
+      // Layer 4: Translucent ground shockwave ring at y = 0.08
+      if (ring) {
+        if (ex.age < 0.55) {
+          const rf = ex.age / 0.55;
+          ring.visible = true;
+          ring.position.set(ex.x, 0.08, ex.z);
+          ring.scale.setScalar((0.8 + rf * 9.5) * ex.scale);
+          (ring.material as THREE.MeshBasicNodeMaterial).opacity = Math.max(0, (1 - rf) * 0.68);
+        } else {
+          ring.visible = false;
+        }
       }
     }
+    void beamStateRef.current;
 
     // ── Procedural Jagged Branching Electric Lightning Bolts (refreshed every 35 ms) ──
     arcRefreshAccum.current += dt;
@@ -881,10 +1075,19 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
         </group>
       ))}
 
-      {/* Instanced Glittering Glass Shard Triangles */}
+      {/* Flat Small Glittering Triangular Cyan-White Glass Shards (ZERO white sticks!) */}
       <instancedMesh ref={glassMeshRef} args={[undefined, undefined, GLASS_POOL]} frustumCulled={false}>
-        <coneGeometry args={[0.6, 1.0, 3]} />
-        <meshStandardNodeMaterial color="#e0f2fe" emissive="#38bdf8" emissiveIntensity={0.4} metalness={0.95} roughness={0.08} />
+        <circleGeometry args={[1.0, 3]} />
+        <meshStandardNodeMaterial
+          color="#bae6fd"
+          emissive="#38bdf8"
+          emissiveIntensity={0.45}
+          metalness={0.92}
+          roughness={0.08}
+          transparent
+          opacity={0.78}
+          side={THREE.DoubleSide}
+        />
       </instancedMesh>
 
       {/* Instanced Sparks / Rim-Grind / Thermal Sear Fountain */}
@@ -893,11 +1096,15 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
         <meshBasicNodeMaterial color="#ffffff" blending={THREE.AdditiveBlending} depthWrite={false} />
       </instancedMesh>
 
-      {/* Instanced Fire Flames & Dark Smoke Plumes */}
-      <instancedMesh ref={fireMeshRef} args={[undefined, undefined, FIRE_POOL]} frustumCulled={false}>
-        <dodecahedronGeometry args={[0.55, 0]} />
-        <meshBasicNodeMaterial color="#ffffff" transparent opacity={0.86} depthWrite={false} />
-      </instancedMesh>
+      {/* Soft Billboard Sprite Fireball Puffs (ZERO flat orange octagons/icosahedrons!) */}
+      {Array.from({ length: FIRE_POOL }).map((_, idx) => (
+        <sprite key={`fp-${idx}`} ref={(el) => { fireSpriteRefs.current[idx] = el; }} material={spriteMats.fireBill} visible={false} />
+      ))}
+
+      {/* Soft Billboard Sprite Dark Charcoal Smoke Billows */}
+      {Array.from({ length: FIRE_POOL }).map((_, idx) => (
+        <sprite key={`sp-${idx}`} ref={(el) => { smokeSpriteRefs.current[idx] = el; }} material={spriteMats.smokeBill} visible={false} />
+      ))}
 
       {/* Fiery Expanding Shockwave Spheres */}
       {Array.from({ length: SHOCKWAVE_POOL }).map((_, idx) => (
@@ -906,31 +1113,34 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
           <meshBasicNodeMaterial
             color="#ff8a2a"
             transparent
-            opacity={0.7}
+            opacity={0.42}
             blending={THREE.AdditiveBlending}
             depthWrite={false}
           />
         </mesh>
       ))}
 
-      {/* Continuous Thermal Laser White-Core Crimson-Orange Beam */}
-      <mesh ref={beamCoreRef} visible={false}>
-        <cylinderGeometry args={[1, 1, 1, 8]} />
-        <meshBasicNodeMaterial color="#fff8e1" blending={THREE.AdditiveBlending} depthWrite={false} />
-      </mesh>
-      <mesh ref={beamOuterRef} visible={false}>
-        <cylinderGeometry args={[1, 1, 1, 8]} />
-        <meshBasicNodeMaterial color="#ff4500" transparent opacity={0.62} blending={THREE.AdditiveBlending} depthWrite={false} />
-      </mesh>
+      {/* 12-Slot Multi-Layer Soft-Sprite Explosions (Core Flash, Fireball, Crimson Shell, Ground Ring) */}
+      {Array.from({ length: EXP_POOL }).map((_, idx) => (
+        <group key={idx}>
+          <sprite ref={(el) => { expCoreRefs.current[idx] = el; }} material={spriteMats.coreBill} visible={false} />
+          <sprite ref={(el) => { expFireRefs.current[idx] = el; }} material={spriteMats.fireBill} visible={false} />
+          <sprite ref={(el) => { expOuterRefs.current[idx] = el; }} material={spriteMats.outerBill} visible={false} />
+          <mesh ref={(el) => { expRingRefs.current[idx] = el; }} rotation={[-Math.PI / 2, 0, 0]} visible={false}>
+            <ringGeometry args={[0.78, 1.0, 28]} />
+            <meshBasicNodeMaterial color="#ffba6b" transparent opacity={0.68} side={THREE.DoubleSide} blending={THREE.AdditiveBlending} depthWrite={false} />
+          </mesh>
+        </group>
+      ))}
 
       {/* Procedural Jagged Branching Electric Lightning Bolts */}
       <lineSegments geometry={lightningGeo} material={lightningMat} frustumCulled={false} />
 
-      {/* Magnetized Quantum Cores dropped by destroyed enemies */}
+      {/* Magnetized Green Nanite Repair Cores dropped by destroyed enemies (+30 HP / +40 Shield) */}
       {Array.from({ length: CORE_POOL }).map((_, idx) => (
         <mesh key={idx} ref={(el) => { coreRefs.current[idx] = el; }} visible={false}>
-          <octahedronGeometry args={[0.45, 0]} />
-          <meshBasicNodeMaterial color="#00e5ff" blending={THREE.AdditiveBlending} depthWrite={false} />
+          <octahedronGeometry args={[0.52, 0]} />
+          <meshBasicNodeMaterial color="#34d399" blending={THREE.AdditiveBlending} depthWrite={false} />
         </mesh>
       ))}
     </>

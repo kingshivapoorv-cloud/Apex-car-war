@@ -1,18 +1,60 @@
-export type DistrictId = 'nexus' | 'shinjuku' | 'foundry' | 'coast';
+// 10x Expanded Open-World City Layout: 2400 x 2400 world units (x: -1200..+1200, z: -1200..+1200)
+// Core Rules:
+// - Central 260 x 260 core (-130..+130) reserved EXCLUSIVELY for Imperial Marble & Gold Grand Central Palace
+// - Diverse Districts outside Palace:
+//   * Multi-Design Skyscraper Downtown (North & West) — 6 distinct architectural templates!
+//   * Hospital & Medical Campus (Northwest) — Ambulance canopy, red cross, atrium walkways, helipad
+//   * School & University Campus (Southwest) — Brick clock tower, arched halls, basketball court
+//   * Residential Communities (West & SW) — 4-7 story apartment blocks w/ balconies & corner cafes
+//   * Sprawling Luxury Villa District (South & SW) — 6 distinct villa designs + turquoise pools!
+//   * Expanded F1 Grand Prix Stunt Arena (East / SE)
+// - STRICT ZERO-PADDING FLUSH COLLIDERS (margin = 0.00): collider bounds match visible facade 1:1!
+// - 240-unit Spatial Sector streaming helper for locked 60 FPS mobile budgets.
+
+import { F1_ARENA, PALACE_CORE_HALF } from './arenaLayout';
+
+export type DistrictId =
+  | 'palace'
+  | 'downtown'
+  | 'hospital'
+  | 'university'
+  | 'residential'
+  | 'villas'
+  | 'f1';
 
 export type BuildingArchetype =
-  | 'glass-spire'
-  | 'brutalist-truss'
-  | 'cyber-market'
-  | 'reactor-complex'
-  | 'coastal-terrace';
+  // 6 distinct Downtown Skyscraper templates
+  | 'tower-spire'
+  | 'tower-artdeco'
+  | 'tower-cantilever'
+  | 'tower-twinbridge'
+  | 'tower-cylinder'
+  | 'tower-exoskeleton'
+  // Civic, Educational, Residential
+  | 'hospital-main'
+  | 'hospital-wing'
+  | 'university-hall'
+  | 'university-clock'
+  | 'residential-mid'
+  // 6 distinct Luxury Villa designs
+  | 'villa-modern'
+  | 'villa-mediterranean'
+  | 'villa-neoclassical'
+  | 'villa-hillside'
+  | 'villa-zen'
+  | 'villa-dome'
+  // Motorsport Paddock
+  | 'f1-paddock';
 
 export type FacadeType =
-  | 'glass-curtain'
-  | 'brutalist-concrete'
-  | 'cyber-market'
-  | 'reactor-plating'
-  | 'coastal-terrace';
+  | 'glass-interior'
+  | 'artdeco-stone'
+  | 'steel-truss'
+  | 'hospital-white'
+  | 'university-brick'
+  | 'residential-stucco'
+  | 'villa-luxury'
+  | 'f1-paddock';
 
 export interface CityBlock {
   id: string;
@@ -21,24 +63,27 @@ export interface CityBlock {
   facadeType: FacadeType;
   x: number;
   z: number;
-  w: number; // full building footprint width along X
-  d: number; // full building footprint depth along Z
-  h: number; // main tower height
+  w: number; // EXACT visible width along X (collider half-extent = w * 0.5, margin = 0.00!)
+  d: number; // EXACT visible depth along Z (collider half-extent = d * 0.5, margin = 0.00!)
+  h: number; // EXACT visible height
   podiumH: number;
   accentColor: string;
+  bodyColor: string;
   yaw: number;
-  // Sidewalk slab dimensions (Layer C at y = 0.22)
   sidewalkX: number;
   sidewalkZ: number;
   sidewalkW: number;
   sidewalkD: number;
-  // Optional flags for district props
-  hasPipeBridge: boolean;
-  hasNeonSign: boolean;
+  hasPool: boolean;
   hasHelipad: boolean;
+  hasNeonSign: boolean;
+  hasBalconies: boolean;
+  hasBasketballCourt: boolean;
+  isDestructible: boolean;
+  sectorKey: string;
+  floors: number;
 }
 
-// Clean registry stored in memory so Sprint 2 can attach shattering glass, fire & blackout effects
 export interface CityRegistryEntry {
   id: string;
   district: DistrictId;
@@ -60,8 +105,8 @@ export interface SidewalkPad {
 export interface RoadStripDef {
   id: string;
   axis: 'x' | 'z';
-  coord: number; // center Z (for axis='x') or center X (for axis='z')
-  width: number; // 22u avenue or 16u cross-street
+  coord: number;
+  width: number;
   isAvenue: boolean;
 }
 
@@ -69,8 +114,8 @@ export interface IntersectionDef {
   id: string;
   x: number;
   z: number;
-  wX: number; // width of crossing Z-road
-  wZ: number; // width of crossing X-road
+  wX: number;
+  wZ: number;
   district: DistrictId;
 }
 
@@ -78,7 +123,7 @@ export interface StreetPropDef {
   x: number;
   z: number;
   yaw: number;
-  kind: 'lamp' | 'signal' | 'kiosk' | 'bollard' | 'transformer';
+  kind: 'lamp' | 'signal' | 'kiosk' | 'bollard' | 'tree' | 'bench';
 }
 
 export interface RepairPadDef {
@@ -107,59 +152,75 @@ export interface DistrictInfo {
   accent: string;
 }
 
-export const CITY_SIZE = 960;
-export const CITY_HALF = CITY_SIZE / 2; // 480
-export const CELL_PITCH = 120; // 8 x 8 city-block grid across 960 m
-export const AVENUE_WIDTH = 22;
-export const CROSS_STREET_WIDTH = 16;
-export const SIDEWALK_HEIGHT = 0.22;
-export const PLAZA_HALF = 112; // Center 2 x 2 blocks open hexagonal combat plaza
-export const COAST_WATERLINE_X = 270;
-export const COAST_WATERLINE_Z = 270;
+export const CITY_SIZE = 2400; // 10x area expansion! x: -1200..+1200, z: -1200..+1200
+export const CITY_HALF = CITY_SIZE / 2; // 1200
+export const CELL_PITCH = 160; // Wide sweeping boulevards & estate plots
+export const AVENUE_WIDTH = 30; // Grand multi-lane boulevards
+export const CROSS_STREET_WIDTH = 22;
+export const SIDEWALK_HEIGHT = 0.06; // Curbless smooth street transitions!
+export const PLAZA_HALF = PALACE_CORE_HALF + 30; // 160m ceremonial perimeter around 260x260 Palace
+export const SECTOR_SIZE = 240; // Spatial sector streaming cell radius
+export const ACTIVE_SECTOR_RADIUS = 240; // Full interior-glass buildings + active colliders inside 240u!
+export const COAST_WATERLINE_X = 1140;
+export const COAST_WATERLINE_Z = 1140;
 
-// Road centerlines along X and Z (9 lines defining 8 x 8 city blocks!)
-export const ROAD_COORDS = [-480, -360, -240, -120, 0, 120, 240, 360, 480] as const;
-export const BLOCK_CENTERS = [-420, -300, -180, -60, 60, 180, 300, 420] as const;
+// Road grid centerlines spanning -1200 .. +1200 (multi-lane grand avenues every 320u)
+export const ROAD_COORDS = [
+  -1120, -960, -800, -640, -480, -320, -160, 0, 160, 320, 480, 640, 800, 960, 1120,
+] as const;
+
+export const BLOCK_CENTERS = [
+  -1040, -880, -720, -560, -400, -240, -80, 80, 240, 400, 560, 720, 880, 1040,
+] as const;
 
 export function getRoadWidthAt(coord: number): number {
-  return Math.abs(coord) % 240 === 0 ? AVENUE_WIDTH : CROSS_STREET_WIDTH;
+  return Math.abs(coord) % 320 === 0 ? AVENUE_WIDTH : CROSS_STREET_WIDTH;
 }
 
 export const DISTRICTS: Record<DistrictId, DistrictInfo> = {
-  nexus: {
-    id: 'nexus',
-    name: 'Central Nexus Plaza',
-    shortName: 'NEXUS PLAZA',
-    accent: '#00E5FF',
-  },
-  shinjuku: {
-    id: 'shinjuku',
-    name: 'Neon Shinjuku',
-    shortName: 'SHINJUKU',
-    accent: '#FF2E93',
-  },
-  foundry: {
-    id: 'foundry',
-    name: 'Reactor Foundry',
-    shortName: 'FOUNDRY',
-    accent: '#F59E0B',
-  },
-  coast: {
-    id: 'coast',
-    name: 'Waterfront Promenade',
-    shortName: 'WATERFRONT',
-    accent: '#22D3EE',
-  },
+  palace: { id: 'palace', name: 'Imperial Grand Central Palace', shortName: 'GRAND PALACE', accent: '#FACC15' },
+  downtown: { id: 'downtown', name: 'Apex Skyscraper Downtown', shortName: 'DOWNTOWN', accent: '#38BDF8' },
+  hospital: { id: 'hospital', name: 'Apex Medical Campus', shortName: 'HOSPITAL', accent: '#F43F5E' },
+  university: { id: 'university', name: 'Imperial University Campus', shortName: 'UNIVERSITY', accent: '#F59E0B' },
+  residential: { id: 'residential', name: 'Westside Residential', shortName: 'RESIDENTIAL', accent: '#34D399' },
+  villas: { id: 'villas', name: 'Luxury Villa Boulevard', shortName: 'VILLA ESTATES', accent: '#2DD4BF' },
+  f1: { id: 'f1', name: 'F1 Grand Prix Stunt Arena', shortName: 'F1 ARENA', accent: '#EF4444' },
 };
 
 export function getDistrictAt(x: number, z: number): DistrictInfo {
-  if (Math.abs(x) <= PLAZA_HALF && Math.abs(z) <= PLAZA_HALF) {
-    return DISTRICTS.nexus;
+  if (Math.abs(x) <= PLAZA_HALF && Math.abs(z) <= PLAZA_HALF) return DISTRICTS.palace;
+  if (
+    Math.abs(x - F1_ARENA.centerX) <= F1_ARENA.halfW + 30 &&
+    Math.abs(z - F1_ARENA.centerZ) <= F1_ARENA.halfD + 30
+  ) {
+    return DISTRICTS.f1;
   }
-  if (x >= 0 && z < 0) return DISTRICTS.shinjuku;
-  if (x < 0 && z >= 0) return DISTRICTS.foundry;
-  if (x >= 0 && z >= 0) return DISTRICTS.coast;
-  return x < -120 ? DISTRICTS.foundry : DISTRICTS.shinjuku;
+  // Northwest: Hospital & Medical Campus
+  if (x <= -320 && z <= -320 && x >= -800 && z >= -800) return DISTRICTS.hospital;
+  // Southwest: University & School Campus
+  if (x <= -320 && z >= 180 && x >= -800 && z <= 560) return DISTRICTS.university;
+  // South & South-West Scenic Sector: Sprawling Luxury Villa District
+  if (z >= 480 && x <= 320 && x >= -1080) return DISTRICTS.villas;
+  // West residential neighborhoods
+  if (x <= -320 && z > -320 && z < 480) return DISTRICTS.residential;
+  return DISTRICTS.downtown;
+}
+
+export function getSectorKey(x: number, z: number): string {
+  const sx = Math.floor(x / SECTOR_SIZE);
+  const sz = Math.floor(z / SECTOR_SIZE);
+  return `${sx},${sz}`;
+}
+
+export function isBlockInActiveRadius(
+  b: Pick<CityBlock, 'x' | 'z' | 'w' | 'd'>,
+  camX: number,
+  camZ: number,
+  radius = ACTIVE_SECTOR_RADIUS
+): boolean {
+  const dx = Math.abs(b.x - camX) - b.w * 0.5;
+  const dz = Math.abs(b.z - camZ) - b.d * 0.5;
+  return dx <= radius && dz <= radius;
 }
 
 function seededRand(seed: number): () => number {
@@ -183,29 +244,54 @@ export interface CityLayout {
   worldBounds: { minX: number; maxX: number; minZ: number; maxZ: number };
 }
 
+const SKYSCRAPER_TEMPLATES: BuildingArchetype[] = [
+  'tower-spire',
+  'tower-artdeco',
+  'tower-cantilever',
+  'tower-twinbridge',
+  'tower-cylinder',
+  'tower-exoskeleton',
+];
+
+const VILLA_TEMPLATES: BuildingArchetype[] = [
+  'villa-modern',
+  'villa-mediterranean',
+  'villa-neoclassical',
+  'villa-hillside',
+  'villa-zen',
+  'villa-dome',
+];
+
+const VILLA_PALETTE: Record<string, { body: string; accent: string }> = {
+  'villa-modern': { body: '#f1f5f9', accent: '#22d3ee' },
+  'villa-mediterranean': { body: '#ead2b5', accent: '#c2410c' },
+  'villa-neoclassical': { body: '#f8f5ee', accent: '#d4a84f' },
+  'villa-hillside': { body: '#473c35', accent: '#f59e0b' },
+  'villa-zen': { body: '#d6d3cd', accent: '#10b981' },
+  'villa-dome': { body: '#cbd5e1', accent: '#38bdf8' },
+};
+
 export function createCityLayout(): CityLayout {
-  const rand = seededRand(202612);
+  const rand = seededRand(20261225);
   const blocks: CityBlock[] = [];
   const registry: CityRegistryEntry[] = [];
   const sidewalks: SidewalkPad[] = [];
   const props: StreetPropDef[] = [];
 
-  // Build crisp road strip definitions (22u avenues + 16u cross-streets)
   const roads: RoadStripDef[] = [];
   for (const c of ROAD_COORDS) {
     const w = getRoadWidthAt(c);
-    const isAv = w === AVENUE_WIDTH;
-    roads.push({ id: `rx-${c}`, axis: 'x', coord: c, width: w, isAvenue: isAv });
-    roads.push({ id: `rz-${c}`, axis: 'z', coord: c, width: w, isAvenue: isAv });
+    roads.push({ id: `rx-${c}`, axis: 'x', coord: c, width: w, isAvenue: w === AVENUE_WIDTH });
+    roads.push({ id: `rz-${c}`, axis: 'z', coord: c, width: w, isAvenue: w === AVENUE_WIDTH });
   }
 
-  // Build interior intersection definitions
   const intersections: IntersectionDef[] = [];
   for (const ix of ROAD_COORDS) {
     for (const iz of ROAD_COORDS) {
-      if (Math.abs(ix) >= 480 || Math.abs(iz) >= 480) continue;
-      if (ix > COAST_WATERLINE_X - 10 && iz > COAST_WATERLINE_Z - 10) continue;
-      if (Math.abs(ix) === 0 && Math.abs(iz) === 0) continue; // open Nexus plaza core
+      if (Math.abs(ix) >= 1120 || Math.abs(iz) >= 1120) continue;
+      if (Math.abs(ix) < PLAZA_HALF && Math.abs(iz) < PLAZA_HALF) continue;
+      if (isInsideF1Skip(ix, iz, 20)) continue;
+      if (ix > COAST_WATERLINE_X - 20 && iz > COAST_WATERLINE_Z - 20) continue;
       intersections.push({
         id: `int-${ix}-${iz}`,
         x: ix,
@@ -217,29 +303,38 @@ export function createCityLayout(): CityLayout {
     }
   }
 
-  // Construct 8 x 8 city-block urban grid (64 total cells)
   let blkIdx = 0;
+  let towerCycle = 0;
+  let villaCycle = 0;
+  let hospitalMainPlaced = false;
+  let univClockPlaced = false;
+
   for (let gx = 0; gx < BLOCK_CENTERS.length; gx++) {
     for (let gz = 0; gz < BLOCK_CENTERS.length; gz++) {
       const cx = BLOCK_CENTERS[gx];
       const cz = BLOCK_CENTERS[gz];
 
-      // Center 2 x 2 blocks carved open for Central Nexus Plaza!
-      if (Math.abs(cx) === 60 && Math.abs(cz) === 60) continue;
+      // Carve open central 320x320 ceremonial zone strictly for the 260x260 Grand Central Palace + ramps!
+      if (Math.abs(cx) < PLAZA_HALF + 20 && Math.abs(cz) < PLAZA_HALF + 20) continue;
 
-      // South-East Waterfront open ocean bay past seawall
-      if (cx > COAST_WATERLINE_X && cz > COAST_WATERLINE_Z) continue;
+      // Carve open wide East grand launch corridor straight out of the Palace East Arch!
+      if (cx > 0 && cx <= 260 && Math.abs(cz) <= 45) continue;
 
-      // Determine exact sidewalk bounds between bordering road edges
-      const westRoadW = getRoadWidthAt(cx - CELL_PITCH * 0.5) * 0.5;
-      const eastRoadW = getRoadWidthAt(cx + CELL_PITCH * 0.5) * 0.5;
-      const northRoadW = getRoadWidthAt(cz - CELL_PITCH * 0.5) * 0.5;
-      const southRoadW = getRoadWidthAt(cz + CELL_PITCH * 0.5) * 0.5;
+      // Carve open the entire expanded F1 Grand Prix Stunt Arena footprint
+      if (isInsideF1Skip(cx, cz, 45)) continue;
 
-      const swMinX = cx - CELL_PITCH * 0.5 + westRoadW;
-      const swMaxX = cx + CELL_PITCH * 0.5 - eastRoadW;
-      const swMinZ = cz - CELL_PITCH * 0.5 + northRoadW;
-      const swMaxZ = cz + CELL_PITCH * 0.5 - southRoadW;
+      // Open SE Ocean Bay
+      if (cx > COAST_WATERLINE_X - 40 && cz > COAST_WATERLINE_Z - 40) continue;
+
+      const westW = getRoadWidthAt(cx - CELL_PITCH * 0.5) * 0.5;
+      const eastW = getRoadWidthAt(cx + CELL_PITCH * 0.5) * 0.5;
+      const northW = getRoadWidthAt(cz - CELL_PITCH * 0.5) * 0.5;
+      const southW = getRoadWidthAt(cz + CELL_PITCH * 0.5) * 0.5;
+
+      const swMinX = cx - CELL_PITCH * 0.5 + westW;
+      const swMaxX = cx + CELL_PITCH * 0.5 - eastW;
+      const swMinZ = cz - CELL_PITCH * 0.5 + northW;
+      const swMaxZ = cz + CELL_PITCH * 0.5 - southW;
       const swW = swMaxX - swMinX;
       const swD = swMaxZ - swMinZ;
       const swCx = (swMinX + swMaxX) * 0.5;
@@ -256,95 +351,144 @@ export function createCityLayout(): CityLayout {
         d: swD,
       });
 
-      // Street furniture along sidewalk perimeter (streetlamps, bollards, kiosks, transformers, signals)
-      const inset = 2.6;
-      const corners: Array<[number, number, number]> = [
-        [swMinX + inset, swMinZ + inset, Math.PI * 0.25],
-        [swMaxX - inset, swMinZ + inset, -Math.PI * 0.25],
-        [swMaxX - inset, swMaxZ - inset, -Math.PI * 0.75],
-        [swMinX + inset, swMaxZ - inset, Math.PI * 0.75],
-      ];
-      corners.forEach(([px, pz, pyaw], ci) => {
-        if ((gx + gz + ci) % 2 === 0) {
-          props.push({ x: px, z: pz, yaw: pyaw, kind: 'lamp' });
-        } else {
-          props.push({ x: px, z: pz, yaw: pyaw, kind: 'signal' });
-        }
-        // Compact bollards flanking corner
-        props.push({ x: px + (ci < 2 ? 2.4 : -2.4), z: pz, yaw: 0, kind: 'bollard' });
-      });
-
-      // Illuminated bus-stop kiosk & transformer boxes along mid-sidewalks
+      // Keep street props lightly distributed along wide outer sidewalk edge (never blocking driveways!)
+      const pInset = 2.2;
       if ((gx + gz) % 2 === 0) {
-        props.push({ x: swCx, z: swMinZ + 2.4, yaw: 0, kind: 'kiosk' });
+        props.push({ x: swMinX + pInset, z: swMinZ + pInset, yaw: Math.PI * 0.25, kind: 'lamp' });
+        props.push({ x: swMaxX - pInset, z: swMaxZ - pInset, yaw: -Math.PI * 0.75, kind: 'lamp' });
       }
-      if ((gx * 3 + gz) % 3 === 0) {
-        props.push({ x: swMaxX - 3.2, z: swCz, yaw: Math.PI / 2, kind: 'transformer' });
+      if ((gx + gz) % 3 === 0) {
+        props.push({ x: swMaxX - pInset, z: swMinZ + pInset, yaw: -Math.PI * 0.25, kind: 'signal' });
+      }
+      if (district === 'villas' || district === 'university' || district === 'residential') {
+        props.push({ x: swMinX + 6, z: swMinZ + 4, yaw: 0, kind: 'tree' });
+        props.push({ x: swMaxX - 6, z: swMaxZ - 4, yaw: 0, kind: 'tree' });
       }
 
-      // Building footprint leaves wide pedestrian sidewalk margin (7-10m) around building
-      const margin = 12 + rand() * 5;
-      const bw = Math.max(36, swW - margin * 2);
-      const bd = Math.max(36, swD - margin * 2);
+      // Skip sparse outer rim blocks randomly to leave breathing avenues & parks
+      if (Math.abs(cx) === 1040 && Math.abs(cz) === 1040 && rand() > 0.45) continue;
 
-      // Assign diverse archetype & matching procedural facade per district!
+      if (district === 'villas') {
+        // Subdivide each luxury estate block into 2 unique side-by-side private villas with driveways & pools!
+        for (let slot = 0; slot < 2; slot++) {
+          const tpl = VILLA_TEMPLATES[(villaCycle++) % VILLA_TEMPLATES.length];
+          const pal = VILLA_PALETTE[tpl];
+          const offX = slot === 0 ? -swW * 0.24 : swW * 0.24;
+          const vx = swCx + offX;
+          const vz = swCz + (rand() - 0.5) * 14;
+          const vw = 28 + rand() * 10;
+          const vd = 26 + rand() * 10;
+          const vh = tpl === 'villa-dome' ? 14 : tpl === 'villa-neoclassical' ? 16 : 9 + rand() * 5;
+          const id = `bld-${blkIdx++}`;
+          const b: CityBlock = {
+            id,
+            district,
+            archetype: tpl,
+            facadeType: 'villa-luxury',
+            x: vx,
+            z: vz,
+            w: vw,
+            d: vd,
+            h: vh,
+            podiumH: 0,
+            accentColor: pal.accent,
+            bodyColor: pal.body,
+            yaw: slot === 0 ? 0 : Math.PI,
+            sidewalkX: swCx,
+            sidewalkZ: swCz,
+            sidewalkW: swW,
+            sidewalkD: swD,
+            hasPool: true,
+            hasHelipad: false,
+            hasNeonSign: false,
+            hasBalconies: tpl === 'villa-mediterranean',
+            hasBasketballCourt: false,
+            isDestructible: true,
+            sectorKey: getSectorKey(vx, vz),
+            floors: Math.max(2, Math.round(vh / 4.2)),
+          };
+          blocks.push(b);
+          registry.push({
+            id,
+            district,
+            archetype: tpl,
+            centerPosition: [vx, vh * 0.5, vz],
+            halfExtents: [vw * 0.5, vh * 0.5, vd * 0.5],
+            facadeType: 'villa-luxury',
+          });
+        }
+        continue;
+      }
+
+      // Single hero building or campus structure per non-villa cell
+      const padMargin = district === 'hospital' || district === 'university' ? 22 : 18 + rand() * 8;
+      const bw = Math.max(38, swW - padMargin * 2);
+      const bd = Math.max(38, swD - padMargin * 2);
+
       let archetype: BuildingArchetype;
       let facadeType: FacadeType;
-      let h = 58;
-      let podiumH = 10;
-      let accentColor = '#00E5FF';
-      let hasPipeBridge = false;
-      let hasNeonSign = false;
+      let h = 64;
+      let bodyColor = '#334155';
+      let accentColor = '#38BDF8';
       let hasHelipad = false;
+      let hasNeonSign = false;
+      let hasBalconies = false;
+      let hasBasketballCourt = false;
 
-      const roll = rand();
-      const ringNearPlaza = Math.abs(cx) <= 180 && Math.abs(cz) <= 180;
-
-      if (district === 'coast' && (cx >= 180 || cz >= 180)) {
-        archetype = roll > 0.25 ? 'coastal-terrace' : 'glass-spire';
-        facadeType = archetype === 'coastal-terrace' ? 'coastal-terrace' : 'glass-curtain';
-        h = 44 + rand() * 48;
-        podiumH = 9;
-        accentColor = '#22D3EE';
-        hasHelipad = roll > 0.6;
-      } else if (district === 'foundry') {
-        archetype = roll > 0.3 ? 'reactor-complex' : 'brutalist-truss';
-        facadeType = archetype === 'reactor-complex' ? 'reactor-plating' : 'brutalist-concrete';
-        h = archetype === 'reactor-complex' ? 36 + rand() * 28 : 54 + rand() * 42;
-        podiumH = 8;
-        accentColor = '#F59E0B';
-        hasPipeBridge = archetype === 'reactor-complex' && roll > 0.55;
-      } else if (district === 'shinjuku') {
-        if (roll > 0.42) {
-          archetype = 'cyber-market';
-          facadeType = 'cyber-market';
-          h = 48 + rand() * 52;
-          accentColor = rand() > 0.5 ? '#FF2E93' : '#00E5FF';
-          hasNeonSign = true;
-        } else if (roll > 0.2) {
-          archetype = 'glass-spire';
-          facadeType = 'glass-curtain';
-          h = 74 + rand() * 68;
-          accentColor = '#38BDF8';
-          hasHelipad = true;
-        } else {
-          archetype = 'brutalist-truss';
-          facadeType = 'brutalist-concrete';
-          h = 62 + rand() * 46;
-          accentColor = '#A855F7';
-        }
+      if (district === 'hospital') {
+        const isMain = !hospitalMainPlaced && cx === -560 && cz === -560;
+        if (isMain) hospitalMainPlaced = true;
+        archetype = isMain ? 'hospital-main' : 'hospital-wing';
+        facadeType = 'hospital-white';
+        h = isMain ? 44 : 28 + rand() * 14;
+        bodyColor = '#f1f5f9';
+        accentColor = '#0d9488';
+        hasHelipad = isMain;
+      } else if (district === 'university') {
+        const isClock = !univClockPlaced && cx === -560 && cz === 400;
+        if (isClock) univClockPlaced = true;
+        archetype = isClock ? 'university-clock' : 'university-hall';
+        facadeType = 'university-brick';
+        h = isClock ? 42 : 18 + rand() * 10;
+        bodyColor = '#b45309';
+        accentColor = '#fde68a';
+        hasBasketballCourt = !isClock && (gx + gz) % 2 === 0;
+      } else if (district === 'residential') {
+        archetype = 'residential-mid';
+        facadeType = 'residential-stucco';
+        h = 18 + rand() * 16; // 4-7 stories
+        const stuccos = ['#cbd5e1', '#e7d5c0', '#c9b7a2', '#b8c7d4'];
+        bodyColor = stuccos[(gx * 7 + gz) % stuccos.length];
+        accentColor = rand() > 0.5 ? '#f59e0b' : '#34d399';
+        hasBalconies = true;
+      } else if (cx >= 340 && Math.abs(cz - F1_ARENA.centerZ) <= F1_ARENA.halfD + 160 && Math.abs(cx - F1_ARENA.centerX) <= F1_ARENA.halfW + 160) {
+        archetype = 'f1-paddock';
+        facadeType = 'f1-paddock';
+        h = 26 + rand() * 16;
+        bodyColor = '#e2e8f0';
+        accentColor = '#ef4444';
       } else {
-        // Nexus ring mixes gleaming Glass Spires + Brutalist Truss towers
-        archetype = roll > 0.38 ? 'glass-spire' : 'brutalist-truss';
-        facadeType = archetype === 'glass-spire' ? 'glass-curtain' : 'brutalist-concrete';
-        h = ringNearPlaza ? 82 + rand() * 72 : 66 + rand() * 60;
-        podiumH = 12;
-        accentColor = '#00E5FF';
-        hasHelipad = archetype === 'glass-spire' && roll > 0.55;
+        // 6 distinct Downtown Skyscraper templates!
+        archetype = SKYSCRAPER_TEMPLATES[(towerCycle++) % SKYSCRAPER_TEMPLATES.length];
+        if (archetype === 'tower-artdeco') {
+          facadeType = 'artdeco-stone';
+          bodyColor = '#d6cbb8';
+          accentColor = '#d4a84f';
+        } else if (archetype === 'tower-exoskeleton' || archetype === 'tower-cantilever') {
+          facadeType = 'steel-truss';
+          bodyColor = '#475569';
+          accentColor = '#38bdf8';
+        } else {
+          facadeType = 'glass-interior';
+          bodyColor = archetype === 'tower-cylinder' ? '#1e293b' : '#254261';
+          accentColor = archetype === 'tower-spire' ? '#00e5ff' : '#38bdf8';
+        }
+        h = 56 + rand() * 88;
+        hasHelipad = archetype === 'tower-twinbridge' || archetype === 'tower-cantilever';
+        hasNeonSign = rand() > 0.65;
       }
 
       const id = `bld-${blkIdx++}`;
-      const yaw = (gx + gz) % 4 === 0 ? 0 : Math.PI * 0.5 * ((gx + gz) % 4);
       const block: CityBlock = {
         id,
         district,
@@ -355,16 +499,22 @@ export function createCityLayout(): CityLayout {
         w: bw,
         d: bd,
         h,
-        podiumH,
+        podiumH: 0, // zero extra hidden height offset!
         accentColor,
-        yaw,
+        bodyColor,
+        yaw: 0, // axis-aligned for exact 1:1 margin=0.00 flush Rapier CuboidCollider match!
         sidewalkX: swCx,
         sidewalkZ: swCz,
         sidewalkW: swW,
         sidewalkD: swD,
-        hasPipeBridge,
-        hasNeonSign,
+        hasPool: false,
         hasHelipad,
+        hasNeonSign,
+        hasBalconies,
+        hasBasketballCourt,
+        isDestructible: true,
+        sectorKey: getSectorKey(swCx, swCz),
+        floors: Math.max(3, Math.round(h / 4.5)),
       };
       blocks.push(block);
 
@@ -372,25 +522,25 @@ export function createCityLayout(): CityLayout {
         id,
         district,
         archetype,
-        centerPosition: [swCx, (podiumH + h) * 0.5, swCz],
-        halfExtents: [bw * 0.5, (podiumH + h) * 0.5, bd * 0.5],
+        centerPosition: [swCx, h * 0.5, swCz],
+        halfExtents: [bw * 0.5, h * 0.5, bd * 0.5],
         facadeType,
       });
     }
   }
 
-  // Glowing Nanite Repair Pads
   const repairPads: RepairPadDef[] = [
-    { id: 'pad-nexus', x: 0, z: 0, radius: 13.5, district: 'nexus' },
-    { id: 'pad-shinjuku', x: 240, z: -240, radius: 10.5, district: 'shinjuku' },
-    { id: 'pad-foundry', x: -240, z: 240, radius: 10.5, district: 'foundry' },
-    { id: 'pad-coast', x: 180, z: 240, radius: 10.5, district: 'coast' },
+    { id: 'pad-palace', x: 0, z: 0, radius: 15, district: 'palace' },
+    { id: 'pad-downtown', x: 0, z: -480, radius: 12, district: 'downtown' },
+    { id: 'pad-hospital', x: -560, z: -480, radius: 12, district: 'hospital' },
+    { id: 'pad-villas', x: -320, z: 640, radius: 12, district: 'villas' },
+    { id: 'pad-f1-pit', x: F1_ARENA.pitLane.x, z: F1_ARENA.pitLane.z, radius: 12, district: 'f1' },
   ];
 
-  // Dual jump ramps flanking Central Nexus Plaza
+  // Approach jump ramps flanking the Palace's grand outer plazas
   const ramps: JumpRampDef[] = [
-    { id: 'ramp-nexus-n', x: -46, z: -72, w: 11, len: 18, height: 3.1, yaw: Math.PI, district: 'nexus' },
-    { id: 'ramp-nexus-s', x: 46, z: 72, w: 11, len: 18, height: 3.1, yaw: 0, district: 'nexus' },
+    { id: 'ramp-palace-n', x: -72, z: -162, w: 12, len: 20, height: 3.4, yaw: Math.PI, district: 'palace' },
+    { id: 'ramp-palace-s', x: 72, z: 162, w: 12, len: 20, height: 3.4, yaw: 0, district: 'palace' },
   ];
 
   return {
@@ -402,7 +552,7 @@ export function createCityLayout(): CityLayout {
     props,
     repairPads,
     ramps,
-    monorailY: 16.5,
+    monorailY: 19.5,
     worldBounds: {
       minX: -CITY_HALF + 20,
       maxX: CITY_HALF - 20,
@@ -412,18 +562,26 @@ export function createCityLayout(): CityLayout {
   };
 }
 
+function isInsideF1Skip(x: number, z: number, pad: number): boolean {
+  return (
+    Math.abs(x - F1_ARENA.centerX) <= F1_ARENA.halfW + pad &&
+    Math.abs(z - F1_ARENA.centerZ) <= F1_ARENA.halfD + pad
+  );
+}
+
 let cachedLayout: CityLayout | null = null;
 export function getSharedCityLayout(): CityLayout {
   if (!cachedLayout) cachedLayout = createCityLayout();
   return cachedLayout;
 }
 
-// Fast 2D circle-vs-AABB city block pushout so cars & tracers respect solid skyscrapers
+// Strict ZERO-PADDING 2D circle-vs-AABB city block pushout (margin = 0.00!)
 export function resolveCityCollision(
   layout: CityLayout,
   x: number,
   z: number,
-  radius: number
+  radius: number,
+  collapsedIds?: Set<string>
 ): { x: number; z: number; collided: boolean; nx: number; nz: number } {
   let rx = x;
   let rz = z;
@@ -433,6 +591,7 @@ export function resolveCityCollision(
 
   for (let i = 0; i < layout.blocks.length; i++) {
     const b = layout.blocks[i];
+    if (collapsedIds?.has(b.id)) continue;
     const hw = b.w * 0.5 + radius;
     const hd = b.d * 0.5 + radius;
     const dx = rx - b.x;
@@ -461,7 +620,6 @@ export function resolveCityCollision(
   if (rz < minZ) { rz = minZ; collided = true; outNz = 1; }
   if (rz > maxZ) { rz = maxZ; collided = true; outNz = -1; }
 
-  // Clamp west/north of SE Waterfront ocean seawall
   if (rx > COAST_WATERLINE_X - radius && rz > COAST_WATERLINE_Z - radius) {
     const penX = rx - (COAST_WATERLINE_X - radius);
     const penZ = rz - (COAST_WATERLINE_Z - radius);
@@ -478,14 +636,14 @@ export function resolveCityCollision(
   return { x: rx, z: rz, collided, nx: outNx, nz: outNz };
 }
 
-// Analytical 2D slab raycast against all skyscraper AABBs for tracers & cover
 export function raycastCityBuildings(
   layout: CityLayout,
   ox: number,
   oz: number,
   dx: number,
   dz: number,
-  maxDist: number
+  maxDist: number,
+  collapsedIds?: Set<string>
 ): { hit: boolean; dist: number; x: number; z: number; buildingId: string | null } {
   let closest = maxDist;
   let hit = false;
@@ -496,6 +654,7 @@ export function raycastCityBuildings(
 
   for (let i = 0; i < layout.blocks.length; i++) {
     const b = layout.blocks[i];
+    if (collapsedIds?.has(b.id)) continue;
     const minX = b.x - b.w * 0.5;
     const maxX = b.x + b.w * 0.5;
     const minZ = b.z - b.d * 0.5;
@@ -530,9 +689,8 @@ export function raycastCityBuildings(
   };
 }
 
-// Pick nearest open street lane intersection/centerline point for patrolling target cars
 export function getNearestStreetPoint(x: number, z: number): { x: number; z: number } {
-  const lanes = [-360, -240, -120, 0, 120, 240, 360];
+  const lanes = [-960, -640, -320, 0, 320, 640, 960];
   let bestX = 0;
   let bestDX = Infinity;
   let bestZ = 0;
@@ -564,5 +722,5 @@ export function findOpenSpawnPoint(
       return { x: res.x, z: res.z };
     }
   }
-  return { x: 0, z: -48 };
+  return { x: 0, z: -180 };
 }

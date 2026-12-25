@@ -19,6 +19,21 @@ import {
   type EnemyMeltMaterialHandle,
 } from '../engine/paintSystem';
 import { getPlayerEvolution, MUTATION_TIERS } from '../engine/combatSystem';
+import { WeaponRig, type WeaponRigRefs } from './WeaponRig';
+import { ApexRepairHand, type ApexRepairHandRefs } from '../weapons/ApexRepairHand';
+import { dayNightBridge } from './DayNightSky';
+
+export type EnemyArchetypeClass = 'scout' | 'rammer' | 'rocketeer' | 'stalker';
+
+export const ENEMY_CLASS_SPECS: Record<
+  EnemyArchetypeClass,
+  { label: string; tag: string; paintHex: string; stripeHex: string; accentHex: string; scale: number; metalness: number; roughness: number }
+> = {
+  scout: { label: 'STRIKER', tag: 'CRIMSON STRIKER', paintHex: '#dc143c', stripeHex: '#f8fafc', accentHex: '#ff2a44', scale: 1.0, metalness: 0.72, roughness: 0.16 },
+  rammer: { label: 'JUGGERNAUT', tag: 'IRON JUGGERNAUT', paintHex: '#475569', stripeHex: '#ff6a00', accentHex: '#ff7a00', scale: 1.3, metalness: 0.45, roughness: 0.56 },
+  rocketeer: { label: 'ROCKETEER', tag: 'AMBER ROCKETEER', paintHex: '#d49b28', stripeHex: '#0f172a', accentHex: '#facc15', scale: 1.18, metalness: 0.52, roughness: 0.38 },
+  stalker: { label: 'STALKER', tag: 'VOLT STALKER', paintHex: '#7c3aed', stripeHex: '#22d3ee', accentHex: '#c084fc', scale: 1.38, metalness: 0.92, roughness: 0.14 },
+};
 
 const TARGET_CAR_LENGTH = 4.65;
 const DRACO_DECODER_PATH = 'https://www.gstatic.com/draco/versioned/decoders/1.5.7/';
@@ -683,10 +698,20 @@ export interface VehicleRigProps {
   barrelSpinRef?: { current: number };
   activeWeaponRef?: { current: 'vulcan' | 'missile' | 'laser' | 'shock' };
   missilePodRef?: { current: number };
+  weaponRigRefs?: WeaponRigRefs;
+  repairHandRefs?: ApexRepairHandRefs;
+  enemyClass?: EnemyArchetypeClass;
   // Enemy Sprint 2 destruction & status refs (zero React re-renders!)
   burstTiresRef?: { current: { FL: boolean; FR: boolean; RL: boolean; RR: boolean } };
   stunTimerRef?: { current: number };
   meltTargetRef?: { current: { x: number; y: number; z: number; intensity: number; scorch: number } };
+  hitFlashRef?: { current: number }; // 75ms metallic hull hit-flash countdown
+  rightHeadlightFlickerRef?: { current: boolean }; // flickers/cuts right cone pre-repair
+  headlightBoostRef?: { current: number }; // portal launch high-beam boost
+  frontWheelSpinRef?: { current: number }; // independent front wheel spin (0 during line-lock burnout!)
+  rearWheelSpinRef?: { current: number }; // independent rear wheel spin (+95 rad/s during burnout!)
+  frontBrakeGlowRef?: { current: number }; // 0..1 glowing red-hot front brake rotors during line-lock
+  chassisVibeRef?: { current: number }; // 0..1 high-freq engine tremor during line-lock
   interceptorActive?: boolean;
 }
 
@@ -716,11 +741,22 @@ export function VehicleRig({
   barrelSpinRef,
   activeWeaponRef,
   missilePodRef,
+  weaponRigRefs,
+  repairHandRefs,
+  enemyClass,
   burstTiresRef,
   stunTimerRef,
   meltTargetRef,
+  hitFlashRef,
+  rightHeadlightFlickerRef,
+  headlightBoostRef,
+  frontWheelSpinRef,
+  rearWheelSpinRef,
+  frontBrakeGlowRef,
+  chassisVibeRef,
   interceptorActive = false,
 }: VehicleRigProps) {
+  const bodyRootRef = useRef<THREE.Group>(null);
   const wheelPivotRefs = useRef<Array<THREE.Group | null>>([]);
   const wheelSpinRefs = useRef<Array<THREE.Group | null>>([]);
   const wheelOuterRefs = useRef<Array<THREE.Mesh | null>>([]);
@@ -729,9 +765,11 @@ export function VehicleRig({
   const spotTargetRRef = useRef<THREE.Object3D>(null);
   const spotLRef = useRef<THREE.SpotLight>(null);
   const spotRRef = useRef<THREE.SpotLight>(null);
+  const beamLRef = useRef<THREE.Mesh>(null);
+  const beamRRef = useRef<THREE.Mesh>(null);
+  const heroUnderglowLightRef = useRef<THREE.PointLight>(null);
   const flameLRef = useRef<THREE.Mesh>(null);
   const flameRRef = useRef<THREE.Mesh>(null);
-  const shieldMeshRef = useRef<THREE.Mesh>(null);
   const droneGroupRef = useRef<THREE.Group>(null);
   const wingLRef = useRef<THREE.Mesh>(null);
   const wingRRef = useRef<THREE.Mesh>(null);
@@ -747,21 +785,28 @@ export function VehicleRig({
   const muzzleLRef = useRef<THREE.Mesh>(null);
   const muzzleRRef = useRef<THREE.Mesh>(null);
   const meltHandleRef = useRef<EnemyMeltMaterialHandle | null>(null);
+  const baseEmissiveIntensityRef = useRef(0);
 
   const tierSpec = isEnemy
     ? MUTATION_TIERS[Math.max(0, Math.min(MUTATION_TIERS.length - 1, mutationTier))]
     : null;
+  const classSpec = isEnemy && enemyClass ? ENEMY_CLASS_SPECS[enemyClass] : null;
   const playerEvo = isPlayer ? getPlayerEvolution(playerLevel) : null;
-  const accentHex = tierSpec ? tierSpec.accentHex : playerEvo ? playerEvo.accentHex : underglowColor;
+  const accentHex = classSpec
+    ? classSpec.accentHex
+    : tierSpec
+      ? tierSpec.accentHex
+      : playerEvo
+        ? playerEvo.accentHex
+        : underglowColor;
+  const enemyPaintHex = classSpec?.paintHex ?? tierSpec?.paintHex ?? '#1e293b';
+  const enemyMetalness = classSpec?.metalness ?? tierSpec?.metalness ?? 0.72;
+  const enemyRoughness = classSpec?.roughness ?? tierSpec?.roughness ?? 0.3;
 
   // Player uses velocity-banded TSL clearcoat paint; enemies use TSL Thermal Metal Melting material
   const bodyPaintMat = useMemo(() => {
-    if (isEnemy && tierSpec) {
-      const handle = createEnemyMeltNodeMaterial(
-        tierSpec.paintHex,
-        tierSpec.metalness,
-        tierSpec.roughness
-      );
+    if (isEnemy && (tierSpec || classSpec)) {
+      const handle = createEnemyMeltNodeMaterial(enemyPaintHex, enemyMetalness, enemyRoughness);
       meltHandleRef.current = handle;
       return handle.material;
     }
@@ -770,15 +815,16 @@ export function VehicleRig({
   }, [isEnemy, enableVelocityBands]);
 
   useEffect(() => {
-    if (isEnemy && tierSpec) {
+    if (isEnemy && (tierSpec || classSpec)) {
       const m = bodyPaintMat as THREE.MeshStandardNodeMaterial;
-      m.color.set(tierSpec.paintHex);
-      m.metalness = tierSpec.metalness;
-      m.roughness = tierSpec.roughness;
+      m.color.set(enemyPaintHex);
+      m.metalness = enemyMetalness;
+      m.roughness = enemyRoughness;
     } else {
       applyProfileToNodeMaterial(bodyPaintMat as THREE.MeshPhysicalNodeMaterial, paint);
+      (bodyPaintMat as THREE.MeshPhysicalNodeMaterial).envMapIntensity = 1.05;
     }
-  }, [bodyPaintMat, paint, isEnemy, tierSpec?.tier]);
+  }, [bodyPaintMat, paint, isEnemy, enemyPaintHex, enemyMetalness, enemyRoughness]);
 
   useEffect(() => {
     return () => {
@@ -788,6 +834,7 @@ export function VehicleRig({
 
   const sharedMats = useMemo(() => {
     const glass = createSmokedGlassMaterial();
+    glass.envMapIntensity = 0.7;
     const trim = createTrimCarbonMaterial();
     const carbon = createCarbonFiberMaterial();
     const chrome = createChromeMaterial();
@@ -801,6 +848,11 @@ export function VehicleRig({
     accentEmissive.color.set(accentHex);
     accentEmissive.emissive.set(accentHex);
     accentEmissive.emissiveIntensity = 4.6;
+
+    const stripeMat = new THREE.MeshStandardNodeMaterial();
+    stripeMat.color.set(classSpec?.stripeHex ?? '#f8fafc');
+    stripeMat.roughness = 0.24;
+    stripeMat.metalness = 0.35;
 
     const rimMat = new THREE.MeshStandardNodeMaterial();
     const rf = RIM_FINISHES[rimFinish];
@@ -820,10 +872,19 @@ export function VehicleRig({
     headlightCone.map = coneTex;
     headlightCone.color.set('#e8f4ff');
     headlightCone.transparent = true;
-    headlightCone.opacity = 0.08;
+    headlightCone.opacity = 0.14;
     headlightCone.depthWrite = false;
     headlightCone.blending = THREE.AdditiveBlending;
     headlightCone.side = THREE.DoubleSide;
+
+    const headlightConeR = new THREE.MeshBasicNodeMaterial();
+    headlightConeR.map = coneTex;
+    headlightConeR.color.set('#e8f4ff');
+    headlightConeR.transparent = true;
+    headlightConeR.opacity = 0.14;
+    headlightConeR.depthWrite = false;
+    headlightConeR.blending = THREE.AdditiveBlending;
+    headlightConeR.side = THREE.DoubleSide;
 
     const underglowMat = new THREE.MeshBasicNodeMaterial();
     underglowMat.map = getUnderglowTexture();
@@ -833,14 +894,6 @@ export function VehicleRig({
     underglowMat.depthWrite = false;
     underglowMat.blending = THREE.AdditiveBlending;
 
-    const shieldMat = new THREE.MeshBasicNodeMaterial();
-    shieldMat.color.set(isEnemy ? accentHex : '#00e5ff');
-    shieldMat.transparent = true;
-    shieldMat.opacity = 0.13;
-    shieldMat.wireframe = true;
-    shieldMat.depthWrite = false;
-    shieldMat.blending = THREE.AdditiveBlending;
-
     const wingHoloMat = new THREE.MeshBasicNodeMaterial();
     wingHoloMat.color.set(tierSpec?.tier === 10 ? '#facc15' : accentHex);
     wingHoloMat.transparent = true;
@@ -849,6 +902,13 @@ export function VehicleRig({
     wingHoloMat.depthWrite = false;
     wingHoloMat.blending = THREE.AdditiveBlending;
 
+    const brakeGlowMat = new THREE.MeshBasicNodeMaterial();
+    brakeGlowMat.color.set('#ff3200');
+    brakeGlowMat.transparent = true;
+    brakeGlowMat.opacity = 0;
+    brakeGlowMat.blending = THREE.AdditiveBlending;
+    brakeGlowMat.depthWrite = false;
+
     return {
       glass,
       trim,
@@ -856,12 +916,14 @@ export function VehicleRig({
       chrome,
       emissiveLight,
       accentEmissive,
+      stripeMat,
       rimMat,
       contactShadow,
       headlightCone,
+      headlightConeR,
       underglowMat,
-      shieldMat,
       wingHoloMat,
+      brakeGlowMat,
     };
   }, [isEnemy]);
 
@@ -878,7 +940,6 @@ export function VehicleRig({
     sharedMats.accentEmissive.color.set(accentHex);
     sharedMats.accentEmissive.emissive.set(accentHex);
     sharedMats.underglowMat.color.set(isEnemy ? accentHex : underglowColor);
-    sharedMats.shieldMat.color.set(isEnemy ? accentHex : '#00e5ff');
     sharedMats.wingHoloMat.color.set(tierSpec?.tier === 10 ? '#facc15' : accentHex);
     if (isEnemy) {
       sharedMats.emissiveLight.color.set(accentHex);
@@ -904,13 +965,30 @@ export function VehicleRig({
     const steerVal = steeringAngleRef?.current ?? 0;
 
     const clampedSteer = THREE.MathUtils.clamp(steerVal, -0.48, 0.48);
+    const fSpin = frontWheelSpinRef ? frontWheelSpinRef.current : spinVal;
+    const rSpin = rearWheelSpinRef ? rearWheelSpinRef.current : spinVal;
+    const brakeGlow = frontBrakeGlowRef?.current ?? 0;
+    sharedMats.brakeGlowMat.opacity = Math.min(0.95, brakeGlow * 0.92);
+
+    // High-frequency chassis tremor during Shot 21 front-brake line-lock burnout
+    if (bodyRootRef.current) {
+      const vibe = chassisVibeRef?.current ?? 0;
+      if (vibe > 0.01) {
+        const now = performance.now();
+        bodyRootRef.current.position.y = alignGroundY + Math.sin(now * 0.17) * 0.024 * vibe;
+        bodyRootRef.current.rotation.z = Math.cos(now * 0.13) * 0.014 * vibe;
+      } else {
+        bodyRootRef.current.position.y = alignGroundY;
+        bodyRootRef.current.rotation.z = 0;
+      }
+    }
 
     for (let i = 0; i < carTemplate.wheels.length; i++) {
       const steerPivot = wheelPivotRefs.current[i];
       const spinPivot = wheelSpinRefs.current[i];
       const wm = wheelOuterRefs.current[i];
       const wInfo = carTemplate.wheels[i];
-      if (spinPivot) spinPivot.rotation.x = spinVal;
+      if (spinPivot) spinPivot.rotation.x = wInfo.isFront ? fSpin : rSpin;
       if (steerPivot) {
         if (wInfo.isFront) {
           steerPivot.rotation.y += (clampedSteer - steerPivot.rotation.y) * Math.min(1, dt * 16);
@@ -956,6 +1034,42 @@ export function VehicleRig({
       sharedMats.emissiveLight.emissiveIntensity = flickerDead ? 0.08 : 4.2;
     }
 
+    // 75ms Metallic Hull Hit-Flash on bodyPaintMat when struck by bullets/lasers/rockets
+    if (hitFlashRef) {
+      const m = bodyPaintMat as THREE.MeshStandardNodeMaterial;
+      if (hitFlashRef.current > 0) {
+        hitFlashRef.current = Math.max(0, hitFlashRef.current - dt);
+        const fRatio = hitFlashRef.current / 0.075;
+        m.emissive.set('#fff3d6');
+        m.emissiveIntensity = 1.65 * fRatio;
+      } else if (baseEmissiveIntensityRef.current !== 0 || m.emissiveIntensity > 0.01) {
+        m.emissive.set('#000000');
+        m.emissiveIntensity = 0;
+        baseEmissiveIntensityRef.current = 0;
+      }
+    }
+
+    // Player volumetric headlight cones + portal launch boost + Act 2 damaged right flicker + auto dusk/dawn fade
+    if (isPlayer) {
+      const hBoost = headlightBoostRef?.current ?? 1.0;
+      const rightDamaged = rightHeadlightFlickerRef?.current ?? false;
+      const flickOn = !rightDamaged || Math.sin(performance.now() * 0.055) > 0.32;
+      const nightOn = Math.max(0.06, Math.min(1, dayNightBridge.nightFactor * 1.15 + dayNightBridge.sunsetFactor * 0.45));
+      const beamScale = hBoost * (hBoost > 1.2 ? 1.0 : nightOn);
+      if (spotLRef.current) spotLRef.current.intensity = 22 * beamScale;
+      if (spotRRef.current) spotRRef.current.intensity = flickOn ? 22 * beamScale : (rightDamaged ? 1.5 * beamScale : 22 * beamScale);
+      sharedMats.headlightCone.opacity = Math.min(0.32, 0.14 * beamScale);
+      sharedMats.headlightConeR.opacity = flickOn ? Math.min(0.32, 0.14 * beamScale) : 0.02;
+      if (beamLRef.current) {
+        beamLRef.current.visible = beamScale > 0.12;
+        beamLRef.current.scale.set(1, 0.9 + 0.15 * hBoost, 1);
+      }
+      if (beamRRef.current) beamRRef.current.visible = beamScale > 0.12 && (flickOn || !rightDamaged);
+      if (heroUnderglowLightRef.current) {
+        heroUnderglowLightRef.current.intensity = 3.5 * nightOn * (hBoost > 1.2 ? 1.45 : 1.0);
+      }
+    }
+
     if (taillightMatRef.current) {
       taillightMatRef.current.emissiveIntensity = brakingRef?.current ? 6.5 : 1.5;
     }
@@ -967,17 +1081,6 @@ export function VehicleRig({
       flameRRef.current.visible = nitroOn;
       flameLRef.current.scale.set(1, 1, sc);
       flameRRef.current.scale.set(1, 1, sc);
-    }
-
-    if (shieldMeshRef.current) {
-      const showShield =
-        shieldActive || (shieldActiveRef?.current ?? false) || Boolean(tierSpec?.hasShieldDome);
-      shieldMeshRef.current.visible = showShield;
-      if (showShield) {
-        shieldMeshRef.current.rotation.y += dt * 1.1;
-        const pulse = 1.0 + Math.sin(performance.now() * 0.008) * 0.03;
-        shieldMeshRef.current.scale.set(pulse, pulse, pulse);
-      }
     }
 
     if (droneGroupRef.current) {
@@ -1034,7 +1137,7 @@ export function VehicleRig({
   });
 
   const alignRotY = ((modelAlign?.rotateYDeg ?? 0) * Math.PI) / 180;
-  const baseScale = tierSpec ? tierSpec.scale : 1;
+  const baseScale = classSpec ? classSpec.scale : tierSpec ? tierSpec.scale : 1;
   const alignScale = (modelAlign?.scaleOffset ?? 1) * baseScale;
   const alignGroundY = modelAlign?.groundYOffset ?? 0;
   const showUnderglow =
@@ -1105,6 +1208,7 @@ export function VehicleRig({
 
       {/* Scaled real car.glb body + mutations */}
       <group
+        ref={bodyRootRef}
         rotation={[0, alignRotY, 0]}
         scale={[alignScale, alignScale, alignScale]}
         position={[0, alignGroundY, 0]}
@@ -1137,6 +1241,16 @@ export function VehicleRig({
                 geometry={w.caliperGeometry}
                 material={sharedMats.accentEmissive}
               />
+            )}
+            {/* Glowing red-hot front brake rotor ring (Shot 21 Line-Lock Burnout!) */}
+            {isPlayer && w.isFront && (
+              <mesh
+                rotation={[0, Math.PI / 2, 0]}
+                position={[w.isLeft ? 0.04 : -0.04, 0, 0]}
+                material={sharedMats.brakeGlowMat}
+              >
+                <torusGeometry args={[0.24, 0.055, 6, 16]} />
+              </mesh>
             )}
             {/* Spinning tire/rim/disc mounted inside spinPivot at local (0, 0, 0) */}
             <group ref={(el) => { wheelSpinRefs.current[idx] = el; }}>
@@ -1174,118 +1288,131 @@ export function VehicleRig({
           />
         </mesh>
 
-        {/* Player Visible Twin-Rotating Vulcan Turret + Pop-Up Missile Pods + Tesla Emitter */}
-        {isPlayer && (
-          <>
-            <group position={[0, 1.08, -0.58]} name="player-cyber-turret">
-              {/* Fixed armored base ring */}
-              <mesh material={sharedMats.carbon}>
-                <cylinderGeometry args={[0.42, 0.48, 0.14, 8]} />
-              </mesh>
-              <mesh position={[0, 0.08, 0]} material={sharedMats.accentEmissive}>
-                <torusGeometry args={[0.38, 0.025, 6, 16]} />
-              </mesh>
-              {/* Rotating Yaw Head */}
-              <group ref={turretYawGroupRef} position={[0, 0.16, 0]}>
-                <mesh material={sharedMats.carbon}>
-                  <boxGeometry args={[0.64, 0.2, 0.62]} />
-                </mesh>
-                <mesh position={[0.33, 0.02, 0]} material={sharedMats.accentEmissive}>
-                  <boxGeometry args={[0.04, 0.08, 0.54]} />
-                </mesh>
-                <mesh position={[-0.33, 0.02, 0]} material={sharedMats.accentEmissive}>
-                  <boxGeometry args={[0.04, 0.08, 0.54]} />
-                </mesh>
-                {/* Rooftop Tesla / Thermal Emitter Coil */}
-                <group ref={teslaEmitterRef} position={[0, 0.24, -0.06]} visible={false}>
-                  <mesh material={sharedMats.chrome}>
-                    <cylinderGeometry args={[0.04, 0.07, 0.34, 8]} />
-                  </mesh>
-                  <mesh position={[0, 0.12, 0]} rotation={[Math.PI / 2, 0, 0]}>
-                    <torusGeometry args={[0.16, 0.024, 6, 14]} />
-                    <meshBasicNodeMaterial color="#7dd3fc" />
-                  </mesh>
-                  <mesh position={[0, 0.2, 0]}>
-                    <sphereGeometry args={[0.085, 8, 8]} />
-                    <meshBasicNodeMaterial color="#e0f2fe" />
-                  </mesh>
-                </group>
-                {/* Pitching Twin Rotating Gatling Barrels + Muzzle Flashes */}
-                <group ref={turretPitchGroupRef} position={[0, 0.02, 0.12]}>
-                  <group ref={barrelSpinLRef} position={[0.19, 0, 0.58]}>
-                    <mesh position={[0.032, 0, 0]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.chrome}>
-                      <cylinderGeometry args={[0.024, 0.026, 1.05, 6]} />
-                    </mesh>
-                    <mesh position={[-0.032, 0, 0]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.chrome}>
-                      <cylinderGeometry args={[0.024, 0.026, 1.05, 6]} />
-                    </mesh>
-                    <mesh position={[0, 0.032, 0]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.chrome}>
-                      <cylinderGeometry args={[0.024, 0.026, 1.05, 6]} />
-                    </mesh>
-                    <mesh position={[0, 0, 0.44]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.carbon}>
-                      <cylinderGeometry args={[0.068, 0.068, 0.08, 8]} />
-                    </mesh>
-                  </group>
-                  <group ref={barrelSpinRRef} position={[-0.19, 0, 0.58]}>
-                    <mesh position={[0.032, 0, 0]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.chrome}>
-                      <cylinderGeometry args={[0.024, 0.026, 1.05, 6]} />
-                    </mesh>
-                    <mesh position={[-0.032, 0, 0]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.chrome}>
-                      <cylinderGeometry args={[0.024, 0.026, 1.05, 6]} />
-                    </mesh>
-                    <mesh position={[0, 0.032, 0]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.chrome}>
-                      <cylinderGeometry args={[0.024, 0.026, 1.05, 6]} />
-                    </mesh>
-                    <mesh position={[0, 0, 0.44]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.carbon}>
-                      <cylinderGeometry args={[0.068, 0.068, 0.08, 8]} />
-                    </mesh>
-                  </group>
-                  <mesh position={[0.19, 0.075, 0.55]} material={sharedMats.accentEmissive}>
-                    <boxGeometry args={[0.026, 0.026, 0.92]} />
-                  </mesh>
-                  <mesh position={[-0.19, 0.075, 0.55]} material={sharedMats.accentEmissive}>
-                    <boxGeometry args={[0.026, 0.026, 0.92]} />
-                  </mesh>
-                  <mesh ref={muzzleLRef} position={[0.19, 0, 1.38]} rotation={[Math.PI / 2, 0, 0]} visible={false}>
-                    <coneGeometry args={[0.085, 0.58, 4]} />
-                    <meshBasicNodeMaterial color="#fff3c4" transparent opacity={0.95} blending={THREE.AdditiveBlending} depthWrite={false} />
-                  </mesh>
-                  <mesh ref={muzzleRRef} position={[-0.19, 0, 1.38]} rotation={[Math.PI / 2, 0, 0]} visible={false}>
-                    <coneGeometry args={[0.085, 0.58, 4]} />
-                    <meshBasicNodeMaterial color="#fff3c4" transparent opacity={0.95} blending={THREE.AdditiveBlending} depthWrite={false} />
-                  </mesh>
-                </group>
-              </group>
-            </group>
+        {/* Player 4-Bay Transforming Mechanical Weapon Animation Rig */}
+        {isPlayer && weaponRigRefs && (
+          <WeaponRig
+            refs={weaponRigRefs}
+            carbonMat={sharedMats.carbon}
+            chromeMat={sharedMats.chrome}
+            accentHex={accentHex}
+          />
+        )}
 
-            {/* Compact Twin Pop-Up Missile Pods on Rear Deck Shoulders */}
-            <group ref={missilePodLRef} position={[0.72, 0.86, -1.55]} name="missile-pod-l">
-              <mesh material={sharedMats.carbon}>
-                <boxGeometry args={[0.28, 0.18, 0.52]} />
+        {/* Shared Stylish 6-DOF Cyber-Surgeon Repair Hand (Act 2 + Live 5s Auto-Repair) */}
+        {isPlayer && repairHandRefs && (
+          <ApexRepairHand
+            refs={repairHandRefs}
+            carbonMat={sharedMats.carbon}
+            chromeMat={sharedMats.chrome}
+          />
+        )}
+
+        {/* High-Contrast Silhouette Villain Hardware (CRIMSON STRIKER / IRON JUGGERNAUT / AMBER ROCKETEER / VOLT STALKER) */}
+        {isEnemy && enemyClass === 'scout' && (
+          <group name="class-scout-kit">
+            {/* Crisp twin white racing stripes */}
+            <mesh position={[0.24, 0.78, 0.8]} material={sharedMats.stripeMat}>
+              <boxGeometry args={[0.14, 0.04, 2.3]} />
+            </mesh>
+            <mesh position={[-0.24, 0.78, 0.8]} material={sharedMats.stripeMat}>
+              <boxGeometry args={[0.14, 0.04, 2.3]} />
+            </mesh>
+            {/* Twin angled red roof wing-blades + hood guns */}
+            <mesh position={[0.62, 1.38, -0.35]} rotation={[0.12, 0, -0.32]} material={sharedMats.accentEmissive}>
+              <boxGeometry args={[0.07, 0.44, 0.96]} />
+            </mesh>
+            <mesh position={[-0.62, 1.38, -0.35]} rotation={[0.12, 0, 0.32]} material={sharedMats.accentEmissive}>
+              <boxGeometry args={[0.07, 0.44, 0.96]} />
+            </mesh>
+            <mesh position={[0.42, 0.84, 1.05]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.chrome}>
+              <cylinderGeometry args={[0.036, 0.04, 0.68, 6]} />
+            </mesh>
+            <mesh position={[-0.42, 0.84, 1.05]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.chrome}>
+              <cylinderGeometry args={[0.036, 0.04, 0.68, 6]} />
+            </mesh>
+          </group>
+        )}
+
+        {isEnemy && enemyClass === 'rammer' && (
+          <group name="class-rammer-kit">
+            {/* Massive spiked front bulldozer ram-plow + glowing orange grille */}
+            <mesh position={[0, 0.38, 2.42]} material={sharedMats.carbon}>
+              <boxGeometry args={[2.56, 0.54, 0.56]} />
+            </mesh>
+            <mesh position={[0, 0.34, 2.7]} material={sharedMats.stripeMat}>
+              <boxGeometry args={[2.46, 0.16, 0.08]} />
+            </mesh>
+            {[-0.96, -0.48, 0, 0.48, 0.96].map((sx, i) => (
+              <mesh key={i} position={[sx, 0.36, 2.86]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.accentEmissive}>
+                <coneGeometry args={[0.13, 0.44, 4]} />
               </mesh>
-              <mesh position={[0.06, 0.02, 0.27]} rotation={[Math.PI / 2, 0, 0]}>
-                <cylinderGeometry args={[0.045, 0.045, 0.04, 8]} />
-                <meshBasicNodeMaterial color="#fb923c" />
+            ))}
+            {/* Hazard-orange twin exhaust stacks & armored side plates */}
+            <mesh position={[0.98, 0.56, -0.25]} material={sharedMats.stripeMat}>
+              <boxGeometry args={[0.16, 0.36, 2.4]} />
+            </mesh>
+            <mesh position={[-0.98, 0.56, -0.25]} material={sharedMats.stripeMat}>
+              <boxGeometry args={[0.16, 0.36, 2.4]} />
+            </mesh>
+            <mesh position={[0.78, 1.48, -1.15]} material={sharedMats.carbon}>
+              <cylinderGeometry args={[0.08, 0.1, 0.85, 8]} />
+            </mesh>
+            <mesh position={[-0.78, 1.48, -1.15]} material={sharedMats.carbon}>
+              <cylinderGeometry args={[0.08, 0.1, 0.85, 8]} />
+            </mesh>
+            <mesh position={[0.78, 1.94, -1.15]} material={sharedMats.accentEmissive}>
+              <sphereGeometry args={[0.11, 8, 8]} />
+            </mesh>
+            <mesh position={[-0.78, 1.94, -1.15]} material={sharedMats.accentEmissive}>
+              <sphereGeometry args={[0.11, 8, 8]} />
+            </mesh>
+          </group>
+        )}
+
+        {isEnemy && enemyClass === 'rocketeer' && (
+          <group name="class-rocketeer-kit">
+            {/* Tall elevated dual-pod armored missile battery with amber warheads */}
+            <mesh position={[0, 1.18, -1.18]} material={sharedMats.stripeMat}>
+              <boxGeometry args={[1.42, 0.18, 0.72]} />
+            </mesh>
+            <mesh position={[0.52, 1.52, -1.18]} material={sharedMats.stripeMat}>
+              <boxGeometry args={[0.48, 0.5, 0.94]} />
+            </mesh>
+            <mesh position={[-0.52, 1.52, -1.18]} material={sharedMats.stripeMat}>
+              <boxGeometry args={[0.48, 0.5, 0.94]} />
+            </mesh>
+            {[-0.64, -0.4, 0.4, 0.64].map((wx, wi) => (
+              <mesh key={wi} position={[wx, 1.52, -0.68]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.accentEmissive}>
+                <coneGeometry args={[0.09, 0.24, 6]} />
               </mesh>
-              <mesh position={[-0.06, 0.02, 0.27]} rotation={[Math.PI / 2, 0, 0]}>
-                <cylinderGeometry args={[0.045, 0.045, 0.04, 8]} />
-                <meshBasicNodeMaterial color="#fb923c" />
-              </mesh>
-            </group>
-            <group ref={missilePodRRef} position={[-0.72, 0.86, -1.55]} name="missile-pod-r">
-              <mesh material={sharedMats.carbon}>
-                <boxGeometry args={[0.28, 0.18, 0.52]} />
-              </mesh>
-              <mesh position={[0.06, 0.02, 0.27]} rotation={[Math.PI / 2, 0, 0]}>
-                <cylinderGeometry args={[0.045, 0.045, 0.04, 8]} />
-                <meshBasicNodeMaterial color="#fb923c" />
-              </mesh>
-              <mesh position={[-0.06, 0.02, 0.27]} rotation={[Math.PI / 2, 0, 0]}>
-                <cylinderGeometry args={[0.045, 0.045, 0.04, 8]} />
-                <meshBasicNodeMaterial color="#fb923c" />
-              </mesh>
-            </group>
-          </>
+            ))}
+            {/* Amber roof warning beacon bar */}
+            <mesh position={[0, 1.32, 0.1]} material={sharedMats.accentEmissive}>
+              <boxGeometry args={[1.18, 0.12, 0.24]} />
+            </mesh>
+          </group>
+        )}
+
+        {isEnemy && enemyClass === 'stalker' && (
+          <group name="class-stalker-kit">
+            {/* Twin tall crackling purple Tesla spire coils + glowing dorsal energy core */}
+            {[-0.58, 0.58].map((sx, i) => (
+              <group key={i} position={[sx, 1.52, -0.22]}>
+                <mesh material={sharedMats.stripeMat}>
+                  <cylinderGeometry args={[0.05, 0.11, 1.02, 8]} />
+                </mesh>
+                <mesh position={[0, 0.2, 0]} rotation={[Math.PI / 2, 0, 0]} material={sharedMats.accentEmissive}>
+                  <torusGeometry args={[0.24, 0.04, 6, 14]} />
+                </mesh>
+                <mesh position={[0, 0.52, 0]} material={sharedMats.stripeMat}>
+                  <octahedronGeometry args={[0.17, 0]} />
+                </mesh>
+              </group>
+            ))}
+            <mesh position={[0, 1.24, -1.0]} material={sharedMats.accentEmissive}>
+              <sphereGeometry args={[0.28, 10, 8]} />
+            </mesh>
+          </group>
         )}
 
         {/* Electric Stun Overlay: 3 crackling blue-white arcing bands wrapped around stunned cars */}
@@ -1418,23 +1545,38 @@ export function VehicleRig({
           </group>
         )}
 
-        {/* Translucent Hex Energy Shield Dome */}
-        <mesh ref={shieldMeshRef} position={[0, 0.72, 0]} visible={false} material={sharedMats.shieldMat}>
-          <icosahedronGeometry args={[2.95, 1]} />
-        </mesh>
+        {/* Wireframe geodesic shield bubble permanently removed */}
 
-        {/* Player SpotLights + headlight cones + nitro exhaust */}
+        {/* Player SpotLights + Volumetric Tapered ConeGeometry Headlight Beams + Cyan Underglow + Nitro */}
         {isPlayer && (
           <>
             <object3D ref={spotTargetLRef} position={[1.4, 0.05, 42]} />
             <object3D ref={spotTargetRRef} position={[-1.4, 0.05, 42]} />
-            <spotLight ref={spotLRef} color="#fff6e8" intensity={20} distance={60} angle={0.44} penumbra={0.65} decay={1.35} position={[0.65, 0.58, 2.25]} />
-            <spotLight ref={spotRRef} color="#fff6e8" intensity={20} distance={60} angle={0.44} penumbra={0.65} decay={1.35} position={[-0.65, 0.58, 2.25]} />
-            <mesh position={[0.72, 0.12, 8.2]} rotation={[-Math.PI / 2, 0, Math.PI]} material={sharedMats.headlightCone}>
-              <planeGeometry args={[2.6, 12.2]} />
+            <spotLight ref={spotLRef} color="#fff6e8" intensity={22} distance={64} angle={0.44} penumbra={0.65} decay={1.35} position={[0.65, 0.58, 2.25]} />
+            <spotLight ref={spotRRef} color="#fff6e8" intensity={22} distance={64} angle={0.44} penumbra={0.65} decay={1.35} position={[-0.65, 0.58, 2.25]} />
+            <pointLight
+              ref={heroUnderglowLightRef}
+              color="#00d4ff"
+              distance={7}
+              decay={2}
+              intensity={3.5}
+              position={[0, 0.22, 0]}
+            />
+            <mesh
+              ref={beamLRef}
+              position={[0.66, 0.44, 7.65]}
+              rotation={[-Math.PI / 2 - 0.045, 0, 0]}
+              material={sharedMats.headlightCone}
+            >
+              <coneGeometry args={[1.65, 11.2, 16, 1, true]} />
             </mesh>
-            <mesh position={[-0.72, 0.12, 8.2]} rotation={[-Math.PI / 2, 0, Math.PI]} material={sharedMats.headlightCone}>
-              <planeGeometry args={[2.6, 12.2]} />
+            <mesh
+              ref={beamRRef}
+              position={[-0.66, 0.44, 7.65]}
+              rotation={[-Math.PI / 2 - 0.045, 0, 0]}
+              material={sharedMats.headlightConeR}
+            >
+              <coneGeometry args={[1.65, 11.2, 16, 1, true]} />
             </mesh>
             <mesh ref={flameLRef} position={[0.26, 0.36, -2.75]} rotation={[-Math.PI / 2, 0, 0]} visible={false}>
               <coneGeometry args={[0.1, 1.05, 8]} />

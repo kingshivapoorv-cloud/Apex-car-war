@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { WorldScene } from './scene/WorldScene';
-import { TitleOverlay } from './ui/TitleOverlay';
+import { CinematicOverlay } from './ui/CinematicOverlay';
 import { GameHUD } from './ui/GameHUD';
 import { GarageDrawer } from './ui/GarageDrawer';
+import { SpeedBlurHud } from './vfx/SpeedBlurHud';
 import { useGameStore } from './store/gameStore';
 
 function PortraitRotateOverlay() {
@@ -40,7 +41,7 @@ function PortraitRotateOverlay() {
         Rotate Device to Landscape
       </h2>
       <p className="text-sm text-[#94A3B8] max-w-xs mb-8">
-        Apex Horizon is designed for horizontal widescreen driving controls.
+        Apex Warlord is designed for horizontal widescreen driving controls.
       </p>
       <button
         type="button"
@@ -55,17 +56,19 @@ function PortraitRotateOverlay() {
 
 export default function App() {
   const phase = useGameStore((s) => s.phase);
+  const gameMode = useGameStore((s) => s.gameMode);
 
   useEffect(() => {
-    document.body.dataset.state = phase;
-  }, [phase]);
+    document.body.dataset.state = gameMode === 'LIVE_GAMEPLAY' ? phase : 'cinematic';
+  }, [phase, gameMode]);
 
   return (
     <main className="relative w-[100dvw] h-[100dvh] overflow-hidden bg-[#07090E]">
       <WorldScene />
-      {phase === 'title' && <TitleOverlay />}
-      <GameHUD />
-      <GarageDrawer />
+      <SpeedBlurHud />
+      {gameMode !== 'LIVE_GAMEPLAY' && <CinematicOverlay />}
+      {gameMode === 'LIVE_GAMEPLAY' && <GameHUD />}
+      {gameMode === 'LIVE_GAMEPLAY' && <GarageDrawer />}
       <PortraitRotateOverlay />
     </main>
   );
