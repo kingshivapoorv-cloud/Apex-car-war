@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
 import { PORTAL_HEIGHT, PORTAL_WIDTH } from '../engine/portalMath';
 import { getCinematicTextures } from '../cinematic/CinematicTextures';
@@ -115,7 +115,7 @@ export function QuantumPortalMesh({ stateRef, name = 'quantum-portal' }: Quantum
     const goldArcGeo = buildJaggedRingGeo(1.08, 0.038, 0.95, 3.7);
     const vortexGeo = new THREE.CircleGeometry(1.0, 40);
 
-    const cyanMat = new THREE.MeshBasicNodeMaterial();
+    const cyanMat = new THREE.MeshBasicMaterial();
     cyanMat.color.set('#00e5ff');
     cyanMat.transparent = true;
     cyanMat.opacity = 0.92;
@@ -123,7 +123,7 @@ export function QuantumPortalMesh({ stateRef, name = 'quantum-portal' }: Quantum
     cyanMat.depthWrite = false;
     cyanMat.side = THREE.DoubleSide;
 
-    const goldMat = new THREE.MeshBasicNodeMaterial();
+    const goldMat = new THREE.MeshBasicMaterial();
     goldMat.color.set('#ffae2b');
     goldMat.transparent = true;
     goldMat.opacity = 0.88;
@@ -131,7 +131,7 @@ export function QuantumPortalMesh({ stateRef, name = 'quantum-portal' }: Quantum
     goldMat.depthWrite = false;
     goldMat.side = THREE.DoubleSide;
 
-    const vortexMat = new THREE.MeshBasicNodeMaterial();
+    const vortexMat = new THREE.MeshBasicMaterial();
     vortexMat.map = spiralTex;
     vortexMat.transparent = true;
     vortexMat.opacity = 0.88;
@@ -139,7 +139,7 @@ export function QuantumPortalMesh({ stateRef, name = 'quantum-portal' }: Quantum
     vortexMat.depthWrite = false;
     vortexMat.side = THREE.DoubleSide;
 
-    const sparkMat = new THREE.SpriteNodeMaterial();
+    const sparkMat = new THREE.SpriteMaterial();
     sparkMat.map = textures.sparkTex;
     sparkMat.color.set('#6df2ff');
     sparkMat.transparent = true;
@@ -147,7 +147,7 @@ export function QuantumPortalMesh({ stateRef, name = 'quantum-portal' }: Quantum
     sparkMat.blending = THREE.AdditiveBlending;
     sparkMat.depthWrite = false;
 
-    const sparkGoldMat = new THREE.SpriteNodeMaterial();
+    const sparkGoldMat = new THREE.SpriteMaterial();
     sparkGoldMat.map = textures.sparkTex;
     sparkGoldMat.color.set('#ffbe55');
     sparkGoldMat.transparent = true;

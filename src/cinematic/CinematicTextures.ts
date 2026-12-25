@@ -2,7 +2,7 @@
 // Highway Monument Stage, and Cinema-Grade Soft Billboard Sprite VFX Pool.
 // Zero external asset downloads, zero 404s, cached once per session.
 
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 
 export interface CinematicTexturePack {
   silverSteelColor: THREE.CanvasTexture;

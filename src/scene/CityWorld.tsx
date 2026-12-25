@@ -1,15 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
-import {
-  abs,
-  color,
-  float,
-  mix,
-  positionWorld,
-  sin,
-  smoothstep,
-  time,
-} from 'three/tsl';
+import * as THREE from 'three';
 import { useFrame, useThree } from '@react-three/fiber';
 import { CuboidCollider, RigidBody, TrimeshCollider, type RapierRigidBody } from '@react-three/rapier';
 import {
@@ -69,26 +59,49 @@ function bakeWorldTrimesh(
   return { vertices, indices };
 }
 
-function createOceanNodeMaterial(): THREE.MeshStandardNodeMaterial {
-  const mat = new THREE.MeshStandardNodeMaterial();
-  const wx = positionWorld.x;
-  const wz = positionWorld.z;
-  const wave1 = sin(wx.mul(0.055).add(time.mul(1.3)));
-  const wave2 = sin(wz.mul(0.08).sub(time.mul(1.0)));
-  const crest = wave1.add(wave2).mul(0.5).add(0.5);
-  const deepCol = color('#051428');
-  const midCol = color('#0e4166');
-  const foamCol = color('#22d3ee');
-  const distEdgeX = abs(wx.sub(COAST_WATERLINE_X));
-  const distEdgeZ = abs(wz.sub(COAST_WATERLINE_Z));
-  const edgeNear = smoothstep(float(40.0), float(0.0), distEdgeX.min(distEdgeZ));
-  const foamWave = sin(wx.add(wz).mul(0.2).add(time.mul(2.4))).mul(0.5).add(0.5);
-  const foamMask = edgeNear.mul(smoothstep(float(0.32), float(0.95), foamWave));
-  mat.colorNode = mix(mix(deepCol, midCol, crest.mul(0.68)), foamCol, foamMask.mul(0.88));
-  mat.emissiveNode = foamCol.mul(foamMask.mul(0.65).add(crest.mul(0.08)));
-  mat.roughness = 0.14;
-  mat.metalness = 0.78;
-  mat.envMapIntensity = 1.9;
+let cachedOceanTex: THREE.CanvasTexture | null = null;
+function getProceduralOceanTexture(): THREE.CanvasTexture {
+  if (cachedOceanTex) return cachedOceanTex;
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const ctx = c.getContext('2d')!;
+  const grad = ctx.createLinearGradient(0, 0, 256, 256);
+  grad.addColorStop(0, '#071b34');
+  grad.addColorStop(0.5, '#0e4166');
+  grad.addColorStop(1, '#082744');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 256, 256);
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.24)';
+  ctx.lineWidth = 3;
+  for (let y = 16; y < 256; y += 32) {
+    ctx.beginPath();
+    for (let x = 0; x <= 256; x += 16) {
+      const wy = y + Math.sin((x / 256) * Math.PI * 2 + y * 0.1) * 5;
+      if (x === 0) ctx.moveTo(x, wy);
+      else ctx.lineTo(x, wy);
+    }
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(36, 36);
+  cachedOceanTex = tex;
+  return tex;
+}
+
+function createOceanNodeMaterial(): THREE.MeshStandardMaterial {
+  const mat = new THREE.MeshStandardMaterial({
+    color: '#0e4166',
+    map: getProceduralOceanTexture(),
+    emissive: '#0c4a6e',
+    emissiveIntensity: 0.26,
+    roughness: 0.16,
+    metalness: 0.72,
+    envMapIntensity: 1.65,
+  });
   return mat;
 }
 
@@ -173,25 +186,25 @@ export function CityWorld({ roadColorMap, roadNormalMap, pillarsRef }: CityWorld
     roadNormalMap.wrapT = THREE.RepeatWrapping;
     roadNormalMap.repeat.set(80, 80);
 
-    const roadMat = new THREE.MeshStandardNodeMaterial();
+    const roadMat = new THREE.MeshStandardMaterial();
     roadMat.map = roadColorMap;
     roadMat.normalMap = roadNormalMap;
     roadMat.roughness = 0.48;
     roadMat.metalness = 0.22;
 
-    const interMat = new THREE.MeshBasicNodeMaterial();
+    const interMat = new THREE.MeshBasicMaterial();
     interMat.map = getIntersectionMarkingTexture();
     interMat.transparent = true;
     interMat.depthWrite = false;
 
-    const sidewalkMat = new THREE.MeshStandardNodeMaterial();
+    const sidewalkMat = new THREE.MeshStandardMaterial();
     sidewalkMat.map = getSidewalkConcreteTexture();
     sidewalkMat.roughness = 0.78;
     sidewalkMat.metalness = 0.08;
 
     // Crisp architectural PBR glass curtain facade (eliminates floating yellow floor pancakes!)
     const officePBR = getOfficeTowerPBR();
-    const smokedGlassFacade = new THREE.MeshStandardNodeMaterial();
+    const smokedGlassFacade = new THREE.MeshStandardMaterial();
     smokedGlassFacade.map = officePBR.map;
     smokedGlassFacade.roughnessMap = officePBR.roughnessMap;
     smokedGlassFacade.emissiveMap = officePBR.emissiveMap;
@@ -203,76 +216,76 @@ export function CityWorld({ roadColorMap, roadNormalMap, pillarsRef }: CityWorld
     smokedGlassFacade.envMapIntensity = 1.15;
 
     // Faraway Atmospheric Skyline Silhouette (1 unlit draw call, tracks Day/Night fog, zero glass/textures)
-    const farSilhouetteMat = new THREE.MeshBasicNodeMaterial();
+    const farSilhouetteMat = new THREE.MeshBasicMaterial();
     farSilhouetteMat.color.set('#090e18');
     farSilhouetteMat.fog = true;
 
     // Batched distant rooftop aviation warning red beacon dots (1 draw call)
-    const farBeaconMat = new THREE.MeshBasicNodeMaterial();
+    const farBeaconMat = new THREE.MeshBasicMaterial();
     farBeaconMat.color.set('#ff2238');
     farBeaconMat.fog = true;
 
-    const solidCrownMat = new THREE.MeshStandardNodeMaterial();
+    const solidCrownMat = new THREE.MeshStandardMaterial();
     solidCrownMat.color.set('#e2e8f0');
     solidCrownMat.roughness = 0.42;
     solidCrownMat.metalness = 0.32;
 
-    const villaRoofMat = new THREE.MeshStandardNodeMaterial();
+    const villaRoofMat = new THREE.MeshStandardMaterial();
     villaRoofMat.color.set('#c2410c');
     villaRoofMat.roughness = 0.65;
     villaRoofMat.metalness = 0.12;
 
-    const poolMat = new THREE.MeshStandardNodeMaterial();
+    const poolMat = new THREE.MeshStandardMaterial();
     poolMat.color.set('#0891b2');
     poolMat.emissive.set('#22d3ee');
     poolMat.emissiveIntensity = 0.9;
     poolMat.roughness = 0.08;
     poolMat.metalness = 0.75;
 
-    const balconyMat = new THREE.MeshStandardNodeMaterial();
+    const balconyMat = new THREE.MeshStandardMaterial();
     balconyMat.color.set('#cbd5e1');
     balconyMat.roughness = 0.7;
 
-    const steelMat = new THREE.MeshStandardNodeMaterial();
+    const steelMat = new THREE.MeshStandardMaterial();
     steelMat.color.set('#2d3748');
     steelMat.metalness = 0.78;
     steelMat.roughness = 0.35;
 
-    const lampGlowMat = new THREE.MeshStandardNodeMaterial();
+    const lampGlowMat = new THREE.MeshStandardMaterial();
     lampGlowMat.color.set('#fef08a');
     lampGlowMat.emissive.set('#f59e0b');
     lampGlowMat.emissiveIntensity = 2.0;
 
-    const treeTrunkMat = new THREE.MeshStandardNodeMaterial();
+    const treeTrunkMat = new THREE.MeshStandardMaterial();
     treeTrunkMat.color.set('#4b3621');
     treeTrunkMat.roughness = 0.92;
 
-    const treeCanopyMat = new THREE.MeshStandardNodeMaterial();
+    const treeCanopyMat = new THREE.MeshStandardMaterial();
     treeCanopyMat.color.set('#1f5e3b');
     treeCanopyMat.roughness = 0.85;
 
-    const hospitalSignMat = new THREE.MeshBasicNodeMaterial();
+    const hospitalSignMat = new THREE.MeshBasicMaterial();
     hospitalSignMat.map = createSignTexture('HOSPITAL +', '#ffffff', '#dc2626');
 
-    const redCrossMat = new THREE.MeshStandardNodeMaterial();
+    const redCrossMat = new THREE.MeshStandardMaterial();
     redCrossMat.color.set('#ef4444');
     redCrossMat.emissive.set('#ef4444');
     redCrossMat.emissiveIntensity = 2.4;
 
-    const helipadMat = new THREE.MeshBasicNodeMaterial();
+    const helipadMat = new THREE.MeshBasicMaterial();
     helipadMat.map = createSignTexture('H', '#1e293b', '#f8fafc');
 
-    const bballMat = new THREE.MeshStandardNodeMaterial();
+    const bballMat = new THREE.MeshStandardMaterial();
     bballMat.color.set('#c2410c');
     bballMat.roughness = 0.75;
 
-    const seawallMat = new THREE.MeshStandardNodeMaterial();
+    const seawallMat = new THREE.MeshStandardMaterial();
     seawallMat.map = getSeawallTexture();
     seawallMat.roughness = 0.65;
 
     const oceanMat = createOceanNodeMaterial();
 
-    const padGlowMat = new THREE.MeshBasicNodeMaterial();
+    const padGlowMat = new THREE.MeshBasicMaterial();
     padGlowMat.color.set('#10b981');
     padGlowMat.transparent = true;
     padGlowMat.opacity = 0.38;
@@ -744,7 +757,7 @@ export function CityWorld({ roadColorMap, roadNormalMap, pillarsRef }: CityWorld
             position={[0, 0.05, 0]}
           >
             <ringGeometry args={[pad.radius * 0.72, pad.radius * 0.88, 6]} />
-            <meshBasicNodeMaterial color="#34d399" transparent opacity={0.9} depthWrite={false} blending={THREE.AdditiveBlending} />
+            <meshBasicMaterial color="#34d399" transparent opacity={0.9} depthWrite={false} blending={THREE.AdditiveBlending} />
           </mesh>
         </group>
       ))}

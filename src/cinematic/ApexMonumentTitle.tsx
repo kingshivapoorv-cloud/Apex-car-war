@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
 import { getCinematicTextures } from './CinematicTextures';
 import type { MonumentMode } from './CinematicTimeline';
@@ -256,7 +256,7 @@ export const ApexMonumentTitle = forwardRef<ApexMonumentApi, ApexMonumentTitlePr
 
   // Multi-material PBR setup matching exact battle-scarred brushed silver, gunmetal, and WAR crimson specs
   const mats = useMemo(() => {
-    const gunmetalFace = new THREE.MeshStandardNodeMaterial({
+    const gunmetalFace = new THREE.MeshStandardMaterial({
       color: '#1c2026',
       map: texPack.gunmetalColor,
       bumpMap: texPack.steelBump,
@@ -264,7 +264,7 @@ export const ApexMonumentTitle = forwardRef<ApexMonumentApi, ApexMonumentTitlePr
       metalness: 0.86,
       roughness: 0.44,
     });
-    const silverFace = new THREE.MeshStandardNodeMaterial({
+    const silverFace = new THREE.MeshStandardMaterial({
       color: '#d4dce4',
       map: texPack.silverSteelColor,
       bumpMap: texPack.steelBump,
@@ -272,12 +272,12 @@ export const ApexMonumentTitle = forwardRef<ApexMonumentApi, ApexMonumentTitlePr
       metalness: 0.88,
       roughness: 0.27,
     });
-    const darkBevel = new THREE.MeshStandardNodeMaterial({
+    const darkBevel = new THREE.MeshStandardMaterial({
       color: '#20252d',
       metalness: 0.92,
       roughness: 0.24,
     });
-    const warCrimsonFace = new THREE.MeshStandardNodeMaterial({
+    const warCrimsonFace = new THREE.MeshStandardMaterial({
       color: '#cc141c',
       map: texPack.warCrimsonColor,
       bumpMap: texPack.warCrimsonBump,
@@ -285,36 +285,36 @@ export const ApexMonumentTitle = forwardRef<ApexMonumentApi, ApexMonumentTitlePr
       metalness: 0.65,
       roughness: 0.35,
     });
-    const wornSteelBevel = new THREE.MeshStandardNodeMaterial({
+    const wornSteelBevel = new THREE.MeshStandardMaterial({
       color: '#9aa4b0',
       metalness: 0.9,
       roughness: 0.26,
     });
-    const flagMat = new THREE.MeshStandardNodeMaterial({
+    const flagMat = new THREE.MeshStandardMaterial({
       color: '#d8dce2',
       map: texPack.checkeredFlagColor,
       metalness: 0.35,
       roughness: 0.56,
       side: THREE.DoubleSide,
     });
-    const dividerCore = new THREE.MeshBasicNodeMaterial({
+    const dividerCore = new THREE.MeshBasicMaterial({
       color: '#ff2229',
     });
-    const dividerFlare = new THREE.MeshBasicNodeMaterial({
+    const dividerFlare = new THREE.MeshBasicMaterial({
       color: '#ff2b33',
       blending: THREE.AdditiveBlending,
       transparent: true,
       opacity: 0.34,
       depthWrite: false,
     });
-    const crackMat = new THREE.MeshBasicNodeMaterial({
+    const crackMat = new THREE.MeshBasicMaterial({
       color: '#ff7a18',
       blending: THREE.AdditiveBlending,
       transparent: true,
       opacity: 0.9,
       depthWrite: false,
     });
-    const beamMat = new THREE.MeshBasicNodeMaterial({
+    const beamMat = new THREE.MeshBasicMaterial({
       color: '#fff4cc',
       transparent: true,
       opacity: 0.08,
@@ -322,7 +322,7 @@ export const ApexMonumentTitle = forwardRef<ApexMonumentApi, ApexMonumentTitlePr
       depthWrite: false,
       side: THREE.DoubleSide,
     });
-    const shadowMat = new THREE.MeshBasicNodeMaterial({
+    const shadowMat = new THREE.MeshBasicMaterial({
       map: texPack.contactShadowColor,
       transparent: true,
       opacity: 0.82,

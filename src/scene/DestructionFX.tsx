@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
 import { CuboidCollider, RigidBody, type RapierRigidBody } from '@react-three/rapier';
 import {
@@ -187,7 +187,7 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
   const beamStateRef = useRef({ active: false, x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0 });
   const vfxTex = useMemo(() => getCinematicTextures(), []);
   const spriteMats = useMemo(() => {
-    const fireBill = new THREE.SpriteNodeMaterial();
+    const fireBill = new THREE.SpriteMaterial();
     fireBill.map = vfxTex.fireballTex;
     fireBill.color.set('#ff8b30');
     fireBill.transparent = true;
@@ -195,14 +195,14 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
     fireBill.depthWrite = false;
     fireBill.blending = THREE.AdditiveBlending;
 
-    const smokeBill = new THREE.SpriteNodeMaterial();
+    const smokeBill = new THREE.SpriteMaterial();
     smokeBill.map = vfxTex.smokeTex;
     smokeBill.color.set('#2a2e38');
     smokeBill.transparent = true;
     smokeBill.opacity = 0.68;
     smokeBill.depthWrite = false;
 
-    const coreBill = new THREE.SpriteNodeMaterial();
+    const coreBill = new THREE.SpriteMaterial();
     coreBill.map = vfxTex.sparkTex;
     coreBill.color.set('#fff4cf');
     coreBill.transparent = true;
@@ -210,7 +210,7 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
     coreBill.depthWrite = false;
     coreBill.blending = THREE.AdditiveBlending;
 
-    const outerBill = new THREE.SpriteNodeMaterial();
+    const outerBill = new THREE.SpriteMaterial();
     outerBill.map = vfxTex.fireballTex;
     outerBill.color.set('#d93818');
     outerBill.transparent = true;
@@ -250,23 +250,23 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
 
   // Decal textures
   const decalMats = useMemo(() => {
-    const glass = new THREE.MeshBasicNodeMaterial();
+    const glass = new THREE.MeshBasicMaterial();
     glass.map = getGlassBreachDecalTexture();
     glass.transparent = true;
     glass.depthWrite = false;
 
-    const blast = new THREE.MeshBasicNodeMaterial();
+    const blast = new THREE.MeshBasicMaterial();
     blast.map = getBlastCraterDecalTexture();
     blast.transparent = true;
     blast.depthWrite = false;
 
-    const scorch = new THREE.MeshBasicNodeMaterial();
+    const scorch = new THREE.MeshBasicMaterial();
     scorch.map = getMoltenScorchDecalTexture();
     scorch.transparent = true;
     scorch.depthWrite = false;
     scorch.blending = THREE.AdditiveBlending;
 
-    const blackout = new THREE.MeshBasicNodeMaterial();
+    const blackout = new THREE.MeshBasicMaterial();
     blackout.color.set('#02040a');
     blackout.transparent = true;
     blackout.opacity = 0.92;
@@ -501,7 +501,7 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
       const mesh = debrisMeshRefs.current[slot];
       if (mesh) {
         mesh.scale.set(sx, sy, sz);
-        (mesh.material as THREE.MeshStandardNodeMaterial).color.set(colorHex);
+        (mesh.material as THREE.MeshStandardMaterial).color.set(colorHex);
         mesh.visible = true;
       }
       if (body) {
@@ -810,7 +810,7 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
       m.visible = true;
       m.position.set(sw.x, sw.y, sw.z);
       m.scale.setScalar(0.5 + p * sw.maxRadius);
-      const mat = m.material as THREE.MeshBasicNodeMaterial;
+      const mat = m.material as THREE.MeshBasicMaterial;
       mat.opacity = (1 - p) * 0.55;
     }
 
@@ -884,7 +884,7 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
           ring.visible = true;
           ring.position.set(ex.x, 0.08, ex.z);
           ring.scale.setScalar((0.8 + rf * 9.5) * ex.scale);
-          (ring.material as THREE.MeshBasicNodeMaterial).opacity = Math.max(0, (1 - rf) * 0.68);
+          (ring.material as THREE.MeshBasicMaterial).opacity = Math.max(0, (1 - rf) * 0.68);
         } else {
           ring.visible = false;
         }
@@ -1053,7 +1053,7 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
           <CuboidCollider args={[0.3, 0.18, 0.35]} mass={25} restitution={0.35} friction={0.65} />
           <mesh ref={(el) => { debrisMeshRefs.current[idx] = el; }} visible={false}>
             <boxGeometry args={[1, 1, 1]} />
-            <meshStandardNodeMaterial color="#475569" roughness={0.55} metalness={0.45} />
+            <meshStandardMaterial color="#475569" roughness={0.55} metalness={0.45} />
           </mesh>
         </RigidBody>
       ))}
@@ -1078,7 +1078,7 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
       {/* Flat Small Glittering Triangular Cyan-White Glass Shards (ZERO white sticks!) */}
       <instancedMesh ref={glassMeshRef} args={[undefined, undefined, GLASS_POOL]} frustumCulled={false}>
         <circleGeometry args={[1.0, 3]} />
-        <meshStandardNodeMaterial
+        <meshStandardMaterial
           color="#bae6fd"
           emissive="#38bdf8"
           emissiveIntensity={0.45}
@@ -1093,7 +1093,7 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
       {/* Instanced Sparks / Rim-Grind / Thermal Sear Fountain */}
       <instancedMesh ref={sparkMeshRef} args={[undefined, undefined, SPARK_POOL]} frustumCulled={false}>
         <boxGeometry args={[1, 1, 1]} />
-        <meshBasicNodeMaterial color="#ffffff" blending={THREE.AdditiveBlending} depthWrite={false} />
+        <meshBasicMaterial color="#ffffff" blending={THREE.AdditiveBlending} depthWrite={false} />
       </instancedMesh>
 
       {/* Soft Billboard Sprite Fireball Puffs (ZERO flat orange octagons/icosahedrons!) */}
@@ -1110,7 +1110,7 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
       {Array.from({ length: SHOCKWAVE_POOL }).map((_, idx) => (
         <mesh key={idx} ref={(el) => { shockRefs.current[idx] = el; }} visible={false}>
           <sphereGeometry args={[1, 14, 10]} />
-          <meshBasicNodeMaterial
+          <meshBasicMaterial
             color="#ff8a2a"
             transparent
             opacity={0.42}
@@ -1128,7 +1128,7 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
           <sprite ref={(el) => { expOuterRefs.current[idx] = el; }} material={spriteMats.outerBill} visible={false} />
           <mesh ref={(el) => { expRingRefs.current[idx] = el; }} rotation={[-Math.PI / 2, 0, 0]} visible={false}>
             <ringGeometry args={[0.78, 1.0, 28]} />
-            <meshBasicNodeMaterial color="#ffba6b" transparent opacity={0.68} side={THREE.DoubleSide} blending={THREE.AdditiveBlending} depthWrite={false} />
+            <meshBasicMaterial color="#ffba6b" transparent opacity={0.68} side={THREE.DoubleSide} blending={THREE.AdditiveBlending} depthWrite={false} />
           </mesh>
         </group>
       ))}
@@ -1140,7 +1140,7 @@ export function DestructionFX({ apiRef }: DestructionFXProps) {
       {Array.from({ length: CORE_POOL }).map((_, idx) => (
         <mesh key={idx} ref={(el) => { coreRefs.current[idx] = el; }} visible={false}>
           <octahedronGeometry args={[0.52, 0]} />
-          <meshBasicNodeMaterial color="#34d399" blending={THREE.AdditiveBlending} depthWrite={false} />
+          <meshBasicMaterial color="#34d399" blending={THREE.AdditiveBlending} depthWrite={false} />
         </mesh>
       ))}
     </>

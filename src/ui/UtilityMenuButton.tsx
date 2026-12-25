@@ -19,11 +19,15 @@ export function UtilityMenuButton({ onOpenPause, variant = 'hud' }: UtilityMenuB
   const audioMuted = useGameStore((s) => s.audioMuted);
   const hapticsEnabled = useGameStore((s) => s.hapticsEnabled);
   const timeOfDayMode = useGameStore((s) => s.timeOfDayMode);
+  const perfTelemetryEnabled = useGameStore((s) => s.perfTelemetryEnabled);
+  const perfStats = useGameStore((s) => s.perfStats);
 
   const toggleAudioMuted = useGameStore((s) => s.toggleAudioMuted);
   const toggleHaptics = useGameStore((s) => s.toggleHaptics);
   const cycleTimeOfDayMode = useGameStore((s) => s.cycleTimeOfDayMode);
+  const setPerfTelemetryEnabled = useGameStore((s) => s.setPerfTelemetryEnabled);
   const replayIntroMovie = useGameStore((s) => s.replayIntroMovie);
+  const jumpToCinematicAct = useGameStore((s) => s.jumpToCinematicAct);
   const togglePause = useGameStore((s) => s.togglePause);
   const deployFromCinematic = useGameStore((s) => s.deployFromCinematic);
 
@@ -184,6 +188,47 @@ export function UtilityMenuButton({ onOpenPause, variant = 'hud' }: UtilityMenuB
             <span>TIME</span>
             <span className="text-[#FACC15]">{timeOfDayMode.toUpperCase()}</span>
           </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              audioEngine.unlock();
+              setPerfTelemetryEnabled(!perfTelemetryEnabled);
+            }}
+            data-testid="perf-toggle-btn"
+            className="w-full px-3.5 py-2.5 flex items-center justify-between text-left text-[11px] font-mono-num tracking-[0.12em] uppercase text-[#E2E8F0] hover:bg-[#131C2D] cursor-pointer"
+          >
+            <span>FPS | CALLS</span>
+            <span className={perfTelemetryEnabled ? 'text-[#00E5FF]' : 'text-[#94A3B8]'}>
+              {perfTelemetryEnabled ? `${perfStats.fps} | ${perfStats.drawCalls}` : 'OFF'}
+            </span>
+          </button>
+
+          <div className="h-px bg-white/10 mx-2" />
+
+          <div className="px-3.5 pt-2 pb-1.5">
+            <div className="text-[9px] font-mono-num tracking-[0.14em] uppercase text-[#94A3B8] mb-1.5">
+              JUMP TO ACT
+            </div>
+            <div className="grid grid-cols-4 gap-1">
+              {([0, 1, 2, 3] as const).map((idx) => (
+                <button
+                  key={`jump-act-${idx}`}
+                  type="button"
+                  data-testid={`jump-act-${idx + 1}`}
+                  onClick={() => {
+                    audioEngine.unlock();
+                    setOpen(false);
+                    jumpToCinematicAct(idx);
+                  }}
+                  className="py-1.5 text-[10px] font-mono-num font-bold tracking-[0.08em] bg-[#131C2D] border border-white/15 text-[#E2E8F0] hover:border-[#00E5FF] hover:text-[#00E5FF] cursor-pointer"
+                >
+                  {`A${idx + 1}`}
+                </button>
+              ))}
+            </div>
+          </div>
 
           <div className="h-px bg-white/10 mx-2" />
 

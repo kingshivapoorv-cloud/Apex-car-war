@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
 import { CuboidCollider, RigidBody, type RapierRigidBody } from '@react-three/rapier';
 import {
@@ -16,6 +16,11 @@ import { getSharedCityLayout, type CityBlock } from '../engine/cityLayout';
 import { getOfficeTowerPBR } from '../engine/cityTextures';
 import { audioEngine } from '../engine/audioEngine';
 import { useGameStore } from '../store/gameStore';
+import { UnifiedDestructionEngine } from '../physics/UnifiedDestructionEngine';
+import { DebrisDamageSystem } from '../physics/DebrisDamageSystem';
+
+export const unifiedDestructionEngine = new UnifiedDestructionEngine();
+export const debrisDamageSystem = new DebrisDamageSystem();
 
 // Global zero-alloc structural destruction bridge shared by WorldScene, CityWorld & EntryCinematicDirector
 export interface StructuralHitCallbackPayload {
@@ -88,16 +93,17 @@ export function StructuralCollapseLayer() {
   const ACTIVE_SLOTS = 6;
   const activeSlotIdsRef = useRef<Array<string | null>>(Array(ACTIVE_SLOTS).fill(null));
   const activePivotRefs = useRef<Array<THREE.Group | null>>([]);
+  const activeUpperBodyRefs = useRef<Array<RapierRigidBody | null>>([]);
   const activeBodyRefs = useRef<Array<THREE.Mesh | null>>([]);
   const activeCoreRefs = useRef<Array<THREE.Mesh | null>>([]);
 
   const mats = useMemo(() => {
     const towerPBR = getOfficeTowerPBR();
-    const shell = new THREE.MeshStandardNodeMaterial();
+    const shell = new THREE.MeshStandardMaterial();
     shell.color.set('#2b3648');
     shell.roughness = 0.72;
     shell.metalness = 0.35;
-    const glass = new THREE.MeshStandardNodeMaterial();
+    const glass = new THREE.MeshStandardMaterial();
     glass.color.set('#c4d4e6');
     glass.map = towerPBR.map;
     glass.roughnessMap = towerPBR.roughnessMap;
@@ -106,11 +112,11 @@ export function StructuralCollapseLayer() {
     glass.emissiveIntensity = 0.72;
     glass.roughness = 0.32;
     glass.metalness = 0.58;
-    const concrete = new THREE.MeshStandardNodeMaterial();
+    const concrete = new THREE.MeshStandardMaterial();
     concrete.color.set('#64748b');
     concrete.roughness = 0.88;
     concrete.metalness = 0.12;
-    const rebar = new THREE.MeshStandardNodeMaterial();
+    const rebar = new THREE.MeshStandardMaterial();
     rebar.color.set('#334155');
     rebar.metalness = 0.78;
     rebar.roughness = 0.42;
@@ -121,11 +127,22 @@ export function StructuralCollapseLayer() {
     // Initialize clean structural state map for every destructible building in the 2400x2400 city
     structuralBridge.states.clear();
     structuralBridge.collapsedIds.clear();
+    unifiedDestructionEngine.buildings.clear();
+    debrisDamageSystem.reset();
     for (const b of layout.blocks) {
       structuralBridge.states.set(
         b.id,
         createBuildingStructuralState(b.id, b.x, b.z, b.w, b.d, b.h, b.district === 'villas' ? 60 : 100)
       );
+      unifiedDestructionEngine.registerBuilding({
+        id: b.id,
+        centerX: b.x,
+        centerZ: b.z,
+        width: b.w,
+        depth: b.d,
+        totalFloors: Math.max(2, Math.round(b.h / 4.2)),
+        floorHeight: 4.2,
+      });
     }
 
     const spawnRubbleAt = (x: number, y: number, z: number, dirX: number, dirZ: number, count: number) => {
@@ -155,14 +172,10 @@ export function StructuralCollapseLayer() {
           const rz = z + dirZ * along + dirX * spread;
           const ry = Math.max(2.0, y + 3.0 + Math.random() * 14);
           body.setTranslation({ x: rx, y: ry, z: rz }, true);
-          body.setLinvel(
-            {
-              x: dirX * (4 + Math.random() * 8) + (Math.random() - 0.5) * 6,
-              y: 2 + Math.random() * 5,
-              z: dirZ * (4 + Math.random() * 8) + (Math.random() - 0.5) * 6,
-            },
-            true
-          );
+          const vx = dirX * (4 + Math.random() * 8) + (Math.random() - 0.5) * 6;
+          const vy = 2 + Math.random() * 5;
+          const vz = dirZ * (4 + Math.random() * 8) + (Math.random() - 0.5) * 6;
+          body.setLinvel({ x: vx, y: vy, z: vz }, true);
           body.setAngvel(
             {
               x: (Math.random() - 0.5) * 3.5,
@@ -171,6 +184,20 @@ export function StructuralCollapseLayer() {
             },
             true
           );
+          debrisDamageSystem.spawn({
+            kind: 'masonry',
+            x: rx,
+            y: ry,
+            z: rz,
+            vx,
+            vy,
+            vz,
+            massKg: 420 + sx * sy * sz * 180,
+            radius: Math.max(sx, sz) * 0.55,
+            scaleX: sx,
+            scaleY: sy,
+            scaleZ: sz,
+          });
         }
       }
     };
@@ -191,6 +218,8 @@ export function StructuralCollapseLayer() {
         const s = structuralBridge.states.get(buildingId);
         const b = blockMap.get(buildingId);
         if (!s || !b) return null;
+        // Lazily pixelate hit floor (8x3x8 hollow perimeter + steel corner pillars + NE/NW/SE/SW quadrant colliders)
+        unifiedDestructionEngine.damageBuildingAt(buildingId, hitX, hitY, hitZ, kind === 'blast' ? 7.5 : 4.2, damage ?? 95);
         const res = applyStructuralDamage(s, hitX, hitZ, kind, damage);
         const muted = useGameStore.getState().audioMuted;
 
@@ -260,6 +289,8 @@ export function StructuralCollapseLayer() {
 
   useFrame((_, rawDt) => {
     const dt = Math.min(rawDt, 0.05);
+    unifiedDestructionEngine.step(dt);
+    debrisDamageSystem.step(dt, 0);
     const slots = activeSlotIdsRef.current;
 
     for (let i = 0; i < ACTIVE_SLOTS; i++) {
@@ -302,6 +333,13 @@ export function StructuralCollapseLayer() {
         core.position.set(0, b.h * 0.47, 0);
       }
 
+      const upperBody = activeUpperBodyRefs.current[i];
+      if (upperBody) {
+        const cy = Math.max(-b.h + 2.2, -s.collapseDropY) + b.h * 0.5;
+        upperBody.setNextKinematicTranslation({ x: b.x + step.shakeOffsetX, y: cy, z: b.z + step.shakeOffsetZ });
+        upperBody.setNextKinematicRotation({ x: _quat.x, y: _quat.y, z: _quat.z, w: _quat.w });
+      }
+
       if (step.justFinishedCollapse && !s.crushChecked) {
         s.crushChecked = true;
         structuralBridge.api?.spawnRubbleAt(b.x, 2, b.z, s.tiltDirX || 1, s.tiltDirZ, 12);
@@ -311,19 +349,28 @@ export function StructuralCollapseLayer() {
 
   return (
     <group name="structural-collapse-layer">
-      {/* Up to 6 active shaking/tilting/toppling building proxy superstructures */}
+      {/* Up to 6 active shaking/tilting/toppling building proxy superstructures + kinematicPositionBased Rapier collider */}
       {Array.from({ length: ACTIVE_SLOTS }).map((_, i) => (
-        <group
-          key={`col-slot-${i}`}
-          ref={(el) => { activePivotRefs.current[i] = el; }}
-          visible={false}
-        >
-          <mesh ref={(el) => { activeBodyRefs.current[i] = el; }} material={mats.glass}>
-            <boxGeometry args={[1, 1, 1]} />
-          </mesh>
-          <mesh ref={(el) => { activeCoreRefs.current[i] = el; }} material={mats.shell}>
-            <boxGeometry args={[1, 1, 1]} />
-          </mesh>
+        <group key={`col-slot-wrap-${i}`}>
+          <RigidBody
+            ref={(el) => { activeUpperBodyRefs.current[i] = el; }}
+            type="kinematicPosition"
+            position={[0, -180 - i * 40, 0]}
+            colliders={false}
+          >
+            <CuboidCollider args={[9, 14, 9]} friction={0.6} restitution={0.18} />
+          </RigidBody>
+          <group
+            ref={(el) => { activePivotRefs.current[i] = el; }}
+            visible={false}
+          >
+            <mesh ref={(el) => { activeBodyRefs.current[i] = el; }} material={mats.glass}>
+              <boxGeometry args={[1, 1, 1]} />
+            </mesh>
+            <mesh ref={(el) => { activeCoreRefs.current[i] = el; }} material={mats.shell}>
+              <boxGeometry args={[1, 1, 1]} />
+            </mesh>
+          </group>
         </group>
       ))}
 

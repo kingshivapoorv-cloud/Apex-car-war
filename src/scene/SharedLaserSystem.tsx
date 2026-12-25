@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
 import {
   LASER_HELIX_SPEC,
@@ -101,14 +101,14 @@ export function SharedLaserSystem({ stateRef }: SharedLaserSystemProps) {
     );
     const ringGeo = new THREE.TorusGeometry(1.1, 0.14, 8, 28);
 
-    const coreMat = new THREE.MeshBasicNodeMaterial();
+    const coreMat = new THREE.MeshBasicMaterial();
     coreMat.color.set('#f0fbff');
     coreMat.transparent = true;
     coreMat.opacity = 0.98;
     coreMat.depthWrite = false;
     coreMat.blending = THREE.AdditiveBlending;
 
-    const outerMat = new THREE.MeshBasicNodeMaterial();
+    const outerMat = new THREE.MeshBasicMaterial();
     outerMat.color.set('#0077ff');
     outerMat.transparent = true;
     outerMat.opacity = 0.68;
@@ -116,7 +116,7 @@ export function SharedLaserSystem({ stateRef }: SharedLaserSystemProps) {
     outerMat.blending = THREE.AdditiveBlending;
     outerMat.side = THREE.DoubleSide;
 
-    const secondaryMat = new THREE.MeshBasicNodeMaterial();
+    const secondaryMat = new THREE.MeshBasicMaterial();
     secondaryMat.color.set('#00e5ff');
     secondaryMat.transparent = true;
     secondaryMat.opacity = 0.42;
@@ -124,28 +124,28 @@ export function SharedLaserSystem({ stateRef }: SharedLaserSystemProps) {
     secondaryMat.blending = THREE.AdditiveBlending;
     secondaryMat.side = THREE.DoubleSide;
 
-    const helixOuterMat = new THREE.MeshBasicNodeMaterial();
+    const helixOuterMat = new THREE.MeshBasicMaterial();
     helixOuterMat.color.set('#00e5ff');
     helixOuterMat.transparent = true;
     helixOuterMat.opacity = 0.88;
     helixOuterMat.depthWrite = false;
     helixOuterMat.blending = THREE.AdditiveBlending;
 
-    const helixInnerMat = new THREE.MeshBasicNodeMaterial();
+    const helixInnerMat = new THREE.MeshBasicMaterial();
     helixInnerMat.color.set('#0077ff');
     helixInnerMat.transparent = true;
     helixInnerMat.opacity = 0.78;
     helixInnerMat.depthWrite = false;
     helixInnerMat.blending = THREE.AdditiveBlending;
 
-    const vortexRingMat = new THREE.MeshBasicNodeMaterial();
+    const vortexRingMat = new THREE.MeshBasicMaterial();
     vortexRingMat.color.set('#4de1ff');
     vortexRingMat.transparent = true;
     vortexRingMat.opacity = 0.85;
     vortexRingMat.depthWrite = false;
     vortexRingMat.blending = THREE.AdditiveBlending;
 
-    const mistMat = new THREE.SpriteNodeMaterial();
+    const mistMat = new THREE.SpriteMaterial();
     mistMat.map = textures.mistTex ?? textures.smokeTex;
     mistMat.color.set('#4de1ff');
     mistMat.transparent = true;
@@ -153,7 +153,7 @@ export function SharedLaserSystem({ stateRef }: SharedLaserSystemProps) {
     mistMat.depthWrite = false;
     mistMat.blending = THREE.AdditiveBlending;
 
-    const glowMat = new THREE.SpriteNodeMaterial();
+    const glowMat = new THREE.SpriteMaterial();
     glowMat.map = textures.sparkTex;
     glowMat.color.set('#4de1ff');
     glowMat.transparent = true;
@@ -161,7 +161,7 @@ export function SharedLaserSystem({ stateRef }: SharedLaserSystemProps) {
     glowMat.depthWrite = false;
     glowMat.blending = THREE.AdditiveBlending;
 
-    const steamMat = new THREE.SpriteNodeMaterial();
+    const steamMat = new THREE.SpriteMaterial();
     steamMat.map = textures.smokeTex;
     steamMat.color.set('#d8f4ff');
     steamMat.transparent = true;

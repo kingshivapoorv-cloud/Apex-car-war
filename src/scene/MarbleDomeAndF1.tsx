@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
 import { CuboidCollider, CylinderCollider, RigidBody, TrimeshCollider } from '@react-three/rapier';
 import {
@@ -191,7 +191,7 @@ export function MarbleDomeAndF1({ pillarsRef }: MarbleDomeAndF1Props) {
   const coreEmblemRef = useRef<THREE.Group>(null);
   const coreRingRef = useRef<THREE.Mesh>(null);
   const chandelierRefs = useRef<Array<THREE.Group | null>>([]);
-  const gantryLightsRef = useRef<Array<THREE.MeshStandardNodeMaterial | null>>([]);
+  const gantryLightsRef = useRef<Array<THREE.MeshStandardMaterial | null>>([]);
   const aerialRingRefs = useRef<Array<THREE.Mesh | null>>([]);
   const pillarGroupRefs = useRef<Array<THREE.Group | null>>([]);
   const pillarStubRefs = useRef<Array<THREE.Mesh | null>>([]);
@@ -229,7 +229,7 @@ export function MarbleDomeAndF1({ pillarsRef }: MarbleDomeAndF1Props) {
 
   const mats = useMemo(() => {
     const marbleTex = getVeinedMarbleTexture();
-    const marbleMat = new THREE.MeshPhysicalNodeMaterial();
+    const marbleMat = new THREE.MeshPhysicalMaterial();
     marbleMat.map = marbleTex;
     marbleMat.color.set('#faf7f0');
     marbleMat.roughness = 0.16;
@@ -241,7 +241,7 @@ export function MarbleDomeAndF1({ pillarsRef }: MarbleDomeAndF1Props) {
     const marbleFloorTex = marbleTex.clone();
     marbleFloorTex.needsUpdate = true;
     marbleFloorTex.repeat.set(8, 8);
-    const marbleFloorMat = new THREE.MeshPhysicalNodeMaterial();
+    const marbleFloorMat = new THREE.MeshPhysicalMaterial();
     marbleFloorMat.map = marbleFloorTex;
     marbleFloorMat.color.set('#f4efe4');
     marbleFloorMat.roughness = 0.16;
@@ -250,7 +250,7 @@ export function MarbleDomeAndF1({ pillarsRef }: MarbleDomeAndF1Props) {
     marbleFloorMat.clearcoatRoughness = 0.12;
     marbleFloorMat.envMapIntensity = 1.5;
 
-    const antiqueGold = new THREE.MeshStandardNodeMaterial();
+    const antiqueGold = new THREE.MeshStandardMaterial();
     antiqueGold.color.set('#d4a84f');
     antiqueGold.emissive.set('#966316');
     antiqueGold.emissiveIntensity = 0.38;
@@ -258,17 +258,17 @@ export function MarbleDomeAndF1({ pillarsRef }: MarbleDomeAndF1Props) {
     antiqueGold.roughness = 0.22;
     antiqueGold.envMapIntensity = 1.9;
 
-    const goldGlow = new THREE.MeshStandardNodeMaterial();
+    const goldGlow = new THREE.MeshStandardMaterial();
     goldGlow.color.set('#fde68a');
     goldGlow.emissive.set('#f59e0b');
     goldGlow.emissiveIntensity = 2.2;
 
-    const palaceUplight = new THREE.MeshStandardNodeMaterial();
+    const palaceUplight = new THREE.MeshStandardMaterial();
     palaceUplight.color.set('#ffe4a3');
     palaceUplight.emissive.set('#f59e0b');
     palaceUplight.emissiveIntensity = 1.6;
 
-    const clerestoryGlass = new THREE.MeshStandardNodeMaterial();
+    const clerestoryGlass = new THREE.MeshStandardMaterial();
     clerestoryGlass.color.set('#bae6fd');
     clerestoryGlass.emissive.set('#7dd3fc');
     clerestoryGlass.emissiveIntensity = 0.95;
@@ -277,19 +277,19 @@ export function MarbleDomeAndF1({ pillarsRef }: MarbleDomeAndF1Props) {
     clerestoryGlass.roughness = 0.1;
     clerestoryGlass.metalness = 0.45;
 
-    const fountainWater = new THREE.MeshStandardNodeMaterial();
+    const fountainWater = new THREE.MeshStandardMaterial();
     fountainWater.color.set('#0e7490');
     fountainWater.emissive.set('#22d3ee');
     fountainWater.emissiveIntensity = 0.65;
     fountainWater.roughness = 0.08;
     fountainWater.metalness = 0.85;
 
-    const obsidianTrim = new THREE.MeshStandardNodeMaterial();
+    const obsidianTrim = new THREE.MeshStandardMaterial();
     obsidianTrim.color.set('#111827');
     obsidianTrim.metalness = 0.72;
     obsidianTrim.roughness = 0.2;
 
-    const domeOuter = new THREE.MeshPhysicalNodeMaterial();
+    const domeOuter = new THREE.MeshPhysicalMaterial();
     domeOuter.map = marbleTex;
     domeOuter.color.set('#f8f4ea');
     domeOuter.roughness = 0.2;
@@ -298,26 +298,26 @@ export function MarbleDomeAndF1({ pillarsRef }: MarbleDomeAndF1Props) {
     domeOuter.side = THREE.DoubleSide;
     domeOuter.envMapIntensity = 1.4;
 
-    const tarmac = new THREE.MeshStandardNodeMaterial();
+    const tarmac = new THREE.MeshStandardMaterial();
     tarmac.color.set('#1b2028');
     tarmac.roughness = 0.46;
     tarmac.metalness = 0.2;
 
     const kerbTex = getF1KerbTexture();
     kerbTex.repeat.set(16, 1);
-    const kerbMat = new THREE.MeshStandardNodeMaterial();
+    const kerbMat = new THREE.MeshStandardMaterial();
     kerbMat.map = kerbTex;
     kerbMat.roughness = 0.58;
     kerbMat.metalness = 0.08;
 
     const checkerTex = getF1CheckeredTexture();
     checkerTex.repeat.set(6, 1);
-    const checkerMat = new THREE.MeshStandardNodeMaterial();
+    const checkerMat = new THREE.MeshStandardMaterial();
     checkerMat.map = checkerTex;
     checkerMat.roughness = 0.38;
 
     const boostTex = getBoostChevronTexture();
-    const boostMat = new THREE.MeshBasicNodeMaterial();
+    const boostMat = new THREE.MeshBasicMaterial();
     boostMat.map = boostTex;
     boostMat.color.set('#22d3ee');
     boostMat.transparent = true;
@@ -325,41 +325,41 @@ export function MarbleDomeAndF1({ pillarsRef }: MarbleDomeAndF1Props) {
     boostMat.depthWrite = false;
     boostMat.blending = THREE.AdditiveBlending;
 
-    const f1Red = new THREE.MeshStandardNodeMaterial();
+    const f1Red = new THREE.MeshStandardMaterial();
     f1Red.color.set('#dc2626');
     f1Red.emissive.set('#991b1b');
     f1Red.emissiveIntensity = 0.45;
     f1Red.roughness = 0.28;
     f1Red.metalness = 0.45;
 
-    const f1White = new THREE.MeshStandardNodeMaterial();
+    const f1White = new THREE.MeshStandardMaterial();
     f1White.color.set('#e5e9f0');
     f1White.roughness = 0.35;
     f1White.metalness = 0.25;
 
-    const darkSteel = new THREE.MeshStandardNodeMaterial();
+    const darkSteel = new THREE.MeshStandardMaterial();
     darkSteel.color.set('#232934');
     darkSteel.metalness = 0.85;
     darkSteel.roughness = 0.32;
 
-    const vipGlass = new THREE.MeshStandardNodeMaterial();
+    const vipGlass = new THREE.MeshStandardMaterial();
     vipGlass.color.set('#0e2a42');
     vipGlass.emissive.set('#0284c7');
     vipGlass.emissiveIntensity = 0.28;
     vipGlass.metalness = 0.92;
     vipGlass.roughness = 0.12;
 
-    const cyanRing = new THREE.MeshBasicNodeMaterial();
+    const cyanRing = new THREE.MeshBasicMaterial();
     cyanRing.color.set('#00e5ff');
     cyanRing.transparent = true;
     cyanRing.opacity = 0.78;
     cyanRing.blending = THREE.AdditiveBlending;
     cyanRing.depthWrite = false;
 
-    const floodWhite = new THREE.MeshBasicNodeMaterial();
+    const floodWhite = new THREE.MeshBasicMaterial();
     floodWhite.color.set('#f8fafc');
 
-    const loopDeckMat = new THREE.MeshStandardNodeMaterial();
+    const loopDeckMat = new THREE.MeshStandardMaterial();
     loopDeckMat.color.set('#1f2631');
     loopDeckMat.emissive.set('#0e7490');
     loopDeckMat.emissiveIntensity = 0.18;
@@ -367,11 +367,11 @@ export function MarbleDomeAndF1({ pillarsRef }: MarbleDomeAndF1Props) {
     loopDeckMat.metalness = 0.52;
     loopDeckMat.side = THREE.DoubleSide;
 
-    const board150 = new THREE.MeshBasicNodeMaterial();
+    const board150 = new THREE.MeshBasicMaterial();
     board150.map = createMarkerBoardTexture('150M');
-    const board100 = new THREE.MeshBasicNodeMaterial();
+    const board100 = new THREE.MeshBasicMaterial();
     board100.map = createMarkerBoardTexture('100M');
-    const board50 = new THREE.MeshBasicNodeMaterial();
+    const board50 = new THREE.MeshBasicMaterial();
     board50.map = createMarkerBoardTexture('50M');
 
     return {
@@ -827,8 +827,8 @@ export function MarbleDomeAndF1({ pillarsRef }: MarbleDomeAndF1Props) {
             {[-6, -3, 0, 3, 6].map((lx, li) => (
               <mesh key={li} position={[lx, 9.8, 1.2]}>
                 <boxGeometry args={[1.4, 0.9, 0.6]} />
-                <meshStandardNodeMaterial
-                  ref={(el: THREE.MeshStandardNodeMaterial | null) => { gantryLightsRef.current[gi * 5 + li] = el; }}
+                <meshStandardMaterial
+                  ref={(el: THREE.MeshStandardMaterial | null) => { gantryLightsRef.current[gi * 5 + li] = el; }}
                   color="#ff1a35"
                   emissive="#ff1a35"
                   emissiveIntensity={3.5}

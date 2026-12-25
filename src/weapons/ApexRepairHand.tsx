@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
 import {
   REPAIR_BAY_LOCAL,
@@ -23,8 +23,8 @@ export interface ApexRepairHandRefs {
 
 export interface ApexRepairHandProps {
   refs: ApexRepairHandRefs;
-  carbonMat?: THREE.MeshStandardNodeMaterial;
-  chromeMat?: THREE.MeshStandardNodeMaterial;
+  carbonMat?: THREE.MeshStandardMaterial;
+  chromeMat?: THREE.MeshStandardMaterial;
 }
 
 // Module-scope scratch vectors (ZERO allocations inside useFrame!)
@@ -60,19 +60,19 @@ export function ApexRepairHand({ refs }: ApexRepairHandProps) {
   const hw = useMemo(() => createUnifiedHardwareMaterials(), []);
 
   const mats = useMemo(() => {
-    const cyanHydraulic = new THREE.MeshBasicNodeMaterial();
+    const cyanHydraulic = new THREE.MeshBasicMaterial();
     cyanHydraulic.color.set('#00e5ff');
     cyanHydraulic.transparent = true;
     cyanHydraulic.opacity = 0.92;
 
-    const lensCrystal = new THREE.MeshBasicNodeMaterial();
+    const lensCrystal = new THREE.MeshBasicMaterial();
     lensCrystal.color.set('#b8f6ff');
     lensCrystal.transparent = true;
     lensCrystal.opacity = 0.95;
     lensCrystal.blending = THREE.AdditiveBlending;
     lensCrystal.depthWrite = false;
 
-    const scanFan = new THREE.MeshBasicNodeMaterial();
+    const scanFan = new THREE.MeshBasicMaterial();
     scanFan.color.set('#00e5ff');
     scanFan.transparent = true;
     scanFan.opacity = 0.3;
@@ -80,7 +80,7 @@ export function ApexRepairHand({ refs }: ApexRepairHandProps) {
     scanFan.depthWrite = false;
     scanFan.side = THREE.DoubleSide;
 
-    const naniteWave = new THREE.MeshBasicNodeMaterial();
+    const naniteWave = new THREE.MeshBasicMaterial();
     naniteWave.color.set('#00f0ff');
     naniteWave.transparent = true;
     naniteWave.opacity = 0.42;
@@ -88,7 +88,7 @@ export function ApexRepairHand({ refs }: ApexRepairHandProps) {
     naniteWave.depthWrite = false;
     naniteWave.side = THREE.DoubleSide;
 
-    const arcSprite = new THREE.SpriteNodeMaterial();
+    const arcSprite = new THREE.SpriteMaterial();
     arcSprite.map = textures.sparkTex;
     arcSprite.color.set('#7deeff');
     arcSprite.transparent = true;

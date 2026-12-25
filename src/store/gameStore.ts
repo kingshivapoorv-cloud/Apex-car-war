@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { getPlayerStatsForLevel, getXpToNextLevel } from '../engine/combatSystem';
 import type { TimeOfDayMode } from '../engine/dayNightCycle';
+import { tryLockLandscapeOrientation } from '../engine/localAssetLoader';
 
 export type GamePhase = 'title' | 'playing' | 'paused';
 export type GameMode =
@@ -16,7 +17,7 @@ export type ControlMode = 'joystick' | 'pads';
 export type WeaponSlotId = 'vulcan' | 'missile' | 'laser' | 'shock';
 export type AeroKitId = 'stock' | 'gt-track' | 'midnight-street' | 'hyper-aero' | 'interceptor';
 export type RimFinishId = 'satin-bronze' | 'machined-silver' | 'stealth-black' | 'titanium-grey';
-export type GpuBackendLabel = 'INITIALIZING' | 'WEBGPU' | 'WEBGL2 FALLBACK';
+export type GpuBackendLabel = 'INITIALIZING' | 'WEBGL2 HIGHP' | 'WEBGPU' | 'WEBGL2 FALLBACK';
 
 export interface PaintProfile {
   presetId: string;
@@ -219,6 +220,8 @@ export interface GameStore {
   threatJumpSignal: number;
   camResetSignal: number;
   cinematicResetSignal: number;
+  cinematicSeekSignal: number;
+  pendingCinematicSeekSec: number | null;
   cinematicTelemetry: CinematicTelemetry;
   telemetry: TelemetrySnapshot;
 
@@ -234,6 +237,8 @@ export interface GameStore {
   setHighlightExportProgress: (pct: number) => void;
   deployFromCinematic: () => void;
   replayIntroMovie: () => void;
+  jumpToCinematicAct: (actIndex: 0 | 1 | 2 | 3) => void;
+  clearPendingCinematicSeek: () => void;
   setPhase: (phase: GamePhase) => void;
   enterHighway: () => void;
   togglePause: () => void;
@@ -413,6 +418,8 @@ export const useGameStore = create<GameStore>((set, get) => ({
   threatJumpSignal: 0,
   camResetSignal: 0,
   cinematicResetSignal: 0,
+  cinematicSeekSignal: 0,
+  pendingCinematicSeekSec: null,
   cinematicTelemetry: {
     t: 0,
     actIndex: 1,
@@ -435,6 +442,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   setHighlightExportProgress: (highlightExportProgress) => set({ highlightExportProgress }),
 
   deployFromCinematic: () => {
+    tryLockLandscapeOrientation();
     const cur = get().gameMode;
     if (
       cur === 'LIVE_GAMEPLAY' ||
@@ -472,9 +480,33 @@ export const useGameStore = create<GameStore>((set, get) => ({
       garageOpen: false,
       photoMode: false,
       defeated: false,
+      pendingCinematicSeekSec: 0,
+      cinematicSeekSignal: s.cinematicSeekSignal + 1,
       cinematicResetSignal: s.cinematicResetSignal + 1,
     }));
   },
+
+  jumpToCinematicAct: (actIndex) => {
+    const seekSec = actIndex * 60.0;
+    if (typeof document !== 'undefined') {
+      document.body.dataset.state = 'cinematic';
+    }
+    set((s) => ({
+      gameMode: 'ENTRY_CINEMATIC',
+      phase: 'playing',
+      garageOpen: false,
+      photoMode: false,
+      defeated: false,
+      portalFlashAlpha: 0,
+      portalWarpSpeedLines: 0,
+      portalBarSlide: 0,
+      portalHudAlpha: 0,
+      pendingCinematicSeekSec: seekSec,
+      cinematicSeekSignal: s.cinematicSeekSignal + 1,
+    }));
+  },
+
+  clearPendingCinematicSeek: () => set({ pendingCinematicSeekSec: null }),
 
   setPhase: (phase) => {
     if (typeof document !== 'undefined') document.body.dataset.state = phase;

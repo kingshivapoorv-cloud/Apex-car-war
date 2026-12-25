@@ -1,4 +1,4 @@
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 
 function seededRand(seed: number): () => number {
   let s = seed >>> 0;

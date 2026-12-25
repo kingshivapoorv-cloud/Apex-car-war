@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { useFrame } from '@react-three/fiber';
@@ -22,6 +22,7 @@ import { getPlayerEvolution, MUTATION_TIERS } from '../engine/combatSystem';
 import { WeaponRig, type WeaponRigRefs } from './WeaponRig';
 import { ApexRepairHand, type ApexRepairHandRefs } from '../weapons/ApexRepairHand';
 import { dayNightBridge } from './DayNightSky';
+import { resolveLocalFirstAssetUrl } from '../engine/localAssetLoader';
 
 export type EnemyArchetypeClass = 'scout' | 'rammer' | 'rocketeer' | 'stalker';
 
@@ -645,29 +646,32 @@ let cachedCarPromise: Promise<MergedCarTemplate> | null = null;
 
 export function loadMergedCarTemplateOnce(): Promise<MergedCarTemplate> {
   if (cachedCarPromise) return cachedCarPromise;
-  const promise = new Promise<MergedCarTemplate>((resolve) => {
-    const loader = new GLTFLoader();
-    loader.setCrossOrigin('anonymous');
-    const draco = new DRACOLoader();
-    draco.setDecoderPath(DRACO_DECODER_PATH);
-    loader.setDRACOLoader(draco);
-    loader.load(
-      CAR_GLB_URL,
-      (gltf) => {
-        draco.dispose();
-        try {
-          resolve(buildMergedTemplateFromGltf(gltf.scene));
-        } catch {
+  const promise = (async () => {
+    const resolvedUrl = await resolveLocalFirstAssetUrl('carGlb');
+    return new Promise<MergedCarTemplate>((resolve) => {
+      const loader = new GLTFLoader();
+      loader.setCrossOrigin('anonymous');
+      const draco = new DRACOLoader();
+      draco.setDecoderPath(DRACO_DECODER_PATH);
+      loader.setDRACOLoader(draco);
+      loader.load(
+        resolvedUrl,
+        (gltf) => {
+          draco.dispose();
+          try {
+            resolve(buildMergedTemplateFromGltf(gltf.scene));
+          } catch {
+            resolve(buildProceduralMergedTemplate());
+          }
+        },
+        undefined,
+        () => {
+          draco.dispose();
           resolve(buildProceduralMergedTemplate());
         }
-      },
-      undefined,
-      () => {
-        draco.dispose();
-        resolve(buildProceduralMergedTemplate());
-      }
-    );
-  });
+      );
+    });
+  })();
   cachedCarPromise = promise;
   return promise;
 }
@@ -760,7 +764,7 @@ export function VehicleRig({
   const wheelPivotRefs = useRef<Array<THREE.Group | null>>([]);
   const wheelSpinRefs = useRef<Array<THREE.Group | null>>([]);
   const wheelOuterRefs = useRef<Array<THREE.Mesh | null>>([]);
-  const taillightMatRef = useRef<THREE.MeshStandardNodeMaterial>(null);
+  const taillightMatRef = useRef<THREE.MeshStandardMaterial>(null);
   const spotTargetLRef = useRef<THREE.Object3D>(null);
   const spotTargetRRef = useRef<THREE.Object3D>(null);
   const spotLRef = useRef<THREE.SpotLight>(null);
@@ -816,13 +820,13 @@ export function VehicleRig({
 
   useEffect(() => {
     if (isEnemy && (tierSpec || classSpec)) {
-      const m = bodyPaintMat as THREE.MeshStandardNodeMaterial;
+      const m = bodyPaintMat as THREE.MeshStandardMaterial;
       m.color.set(enemyPaintHex);
       m.metalness = enemyMetalness;
       m.roughness = enemyRoughness;
     } else {
-      applyProfileToNodeMaterial(bodyPaintMat as THREE.MeshPhysicalNodeMaterial, paint);
-      (bodyPaintMat as THREE.MeshPhysicalNodeMaterial).envMapIntensity = 1.05;
+      applyProfileToNodeMaterial(bodyPaintMat as THREE.MeshPhysicalMaterial, paint);
+      (bodyPaintMat as THREE.MeshPhysicalMaterial).envMapIntensity = 1.05;
     }
   }, [bodyPaintMat, paint, isEnemy, enemyPaintHex, enemyMetalness, enemyRoughness]);
 
@@ -839,36 +843,36 @@ export function VehicleRig({
     const carbon = createCarbonFiberMaterial();
     const chrome = createChromeMaterial();
 
-    const emissiveLight = new THREE.MeshStandardNodeMaterial();
+    const emissiveLight = new THREE.MeshStandardMaterial();
     emissiveLight.color.set(isEnemy ? accentHex : '#eef6ff');
     emissiveLight.emissive.set(isEnemy ? accentHex : '#e8f5ff');
     emissiveLight.emissiveIntensity = isEnemy ? 4.2 : 3.2;
 
-    const accentEmissive = new THREE.MeshStandardNodeMaterial();
+    const accentEmissive = new THREE.MeshStandardMaterial();
     accentEmissive.color.set(accentHex);
     accentEmissive.emissive.set(accentHex);
     accentEmissive.emissiveIntensity = 4.6;
 
-    const stripeMat = new THREE.MeshStandardNodeMaterial();
+    const stripeMat = new THREE.MeshStandardMaterial();
     stripeMat.color.set(classSpec?.stripeHex ?? '#f8fafc');
     stripeMat.roughness = 0.24;
     stripeMat.metalness = 0.35;
 
-    const rimMat = new THREE.MeshStandardNodeMaterial();
+    const rimMat = new THREE.MeshStandardMaterial();
     const rf = RIM_FINISHES[rimFinish];
     rimMat.color.set(isEnemy ? '#20242d' : rf.color);
     rimMat.metalness = isEnemy ? 0.85 : rf.metalness;
     rimMat.roughness = isEnemy ? 0.28 : rf.roughness;
     rimMat.envMapIntensity = 1.8;
 
-    const contactShadow = new THREE.MeshBasicNodeMaterial();
+    const contactShadow = new THREE.MeshBasicMaterial();
     contactShadow.map = getContactShadowTexture();
     contactShadow.transparent = true;
     contactShadow.depthWrite = false;
     contactShadow.opacity = 0.84;
 
     const coneTex = getHeadlightConeTexture();
-    const headlightCone = new THREE.MeshBasicNodeMaterial();
+    const headlightCone = new THREE.MeshBasicMaterial();
     headlightCone.map = coneTex;
     headlightCone.color.set('#e8f4ff');
     headlightCone.transparent = true;
@@ -877,7 +881,7 @@ export function VehicleRig({
     headlightCone.blending = THREE.AdditiveBlending;
     headlightCone.side = THREE.DoubleSide;
 
-    const headlightConeR = new THREE.MeshBasicNodeMaterial();
+    const headlightConeR = new THREE.MeshBasicMaterial();
     headlightConeR.map = coneTex;
     headlightConeR.color.set('#e8f4ff');
     headlightConeR.transparent = true;
@@ -886,7 +890,7 @@ export function VehicleRig({
     headlightConeR.blending = THREE.AdditiveBlending;
     headlightConeR.side = THREE.DoubleSide;
 
-    const underglowMat = new THREE.MeshBasicNodeMaterial();
+    const underglowMat = new THREE.MeshBasicMaterial();
     underglowMat.map = getUnderglowTexture();
     underglowMat.color.set(isEnemy ? accentHex : underglowColor);
     underglowMat.transparent = true;
@@ -894,7 +898,7 @@ export function VehicleRig({
     underglowMat.depthWrite = false;
     underglowMat.blending = THREE.AdditiveBlending;
 
-    const wingHoloMat = new THREE.MeshBasicNodeMaterial();
+    const wingHoloMat = new THREE.MeshBasicMaterial();
     wingHoloMat.color.set(tierSpec?.tier === 10 ? '#facc15' : accentHex);
     wingHoloMat.transparent = true;
     wingHoloMat.opacity = 0.62;
@@ -902,7 +906,7 @@ export function VehicleRig({
     wingHoloMat.depthWrite = false;
     wingHoloMat.blending = THREE.AdditiveBlending;
 
-    const brakeGlowMat = new THREE.MeshBasicNodeMaterial();
+    const brakeGlowMat = new THREE.MeshBasicMaterial();
     brakeGlowMat.color.set('#ff3200');
     brakeGlowMat.transparent = true;
     brakeGlowMat.opacity = 0;
@@ -1036,7 +1040,7 @@ export function VehicleRig({
 
     // 75ms Metallic Hull Hit-Flash on bodyPaintMat when struck by bullets/lasers/rockets
     if (hitFlashRef) {
-      const m = bodyPaintMat as THREE.MeshStandardNodeMaterial;
+      const m = bodyPaintMat as THREE.MeshStandardMaterial;
       if (hitFlashRef.current > 0) {
         hitFlashRef.current = Math.max(0, hitFlashRef.current - dt);
         const fRatio = hitFlashRef.current / 0.075;
@@ -1280,7 +1284,7 @@ export function VehicleRig({
         {/* Rear taillight blade */}
         <mesh position={[0, 0.68, -2.14]}>
           <boxGeometry args={[1.48, 0.055, 0.06]} />
-          <meshStandardNodeMaterial
+          <meshStandardMaterial
             ref={taillightMatRef}
             color={isEnemy ? accentHex : '#ff1a35'}
             emissive={isEnemy ? accentHex : '#ff1a35'}
@@ -1420,15 +1424,15 @@ export function VehicleRig({
           <group ref={stunBandsRef} position={[0, 0.68, 0]} visible={false}>
             <mesh rotation={[Math.PI / 2, 0.25, 0]}>
               <torusGeometry args={[1.42, 0.04, 6, 20]} />
-              <meshBasicNodeMaterial color="#e0f2fe" transparent opacity={0.95} blending={THREE.AdditiveBlending} depthWrite={false} />
+              <meshBasicMaterial color="#e0f2fe" transparent opacity={0.95} blending={THREE.AdditiveBlending} depthWrite={false} />
             </mesh>
             <mesh rotation={[Math.PI / 2 - 0.35, -0.45, 0]} position={[0, 0.16, 0.35]}>
               <torusGeometry args={[1.28, 0.036, 6, 18]} />
-              <meshBasicNodeMaterial color="#38bdf8" transparent opacity={0.9} blending={THREE.AdditiveBlending} depthWrite={false} />
+              <meshBasicMaterial color="#38bdf8" transparent opacity={0.9} blending={THREE.AdditiveBlending} depthWrite={false} />
             </mesh>
             <mesh rotation={[Math.PI / 2 + 0.32, 0.5, 0]} position={[0, -0.05, -0.35]}>
               <torusGeometry args={[1.34, 0.038, 6, 18]} />
-              <meshBasicNodeMaterial color="#7dd3fc" transparent opacity={0.9} blending={THREE.AdditiveBlending} depthWrite={false} />
+              <meshBasicMaterial color="#7dd3fc" transparent opacity={0.9} blending={THREE.AdditiveBlending} depthWrite={false} />
             </mesh>
           </group>
         )}
@@ -1580,11 +1584,11 @@ export function VehicleRig({
             </mesh>
             <mesh ref={flameLRef} position={[0.26, 0.36, -2.75]} rotation={[-Math.PI / 2, 0, 0]} visible={false}>
               <coneGeometry args={[0.1, 1.05, 8]} />
-              <meshBasicNodeMaterial color="#00e5ff" transparent opacity={0.9} blending={THREE.AdditiveBlending} depthWrite={false} />
+              <meshBasicMaterial color="#00e5ff" transparent opacity={0.9} blending={THREE.AdditiveBlending} depthWrite={false} />
             </mesh>
             <mesh ref={flameRRef} position={[-0.26, 0.36, -2.75]} rotation={[-Math.PI / 2, 0, 0]} visible={false}>
               <coneGeometry args={[0.1, 1.05, 8]} />
-              <meshBasicNodeMaterial color="#00e5ff" transparent opacity={0.9} blending={THREE.AdditiveBlending} depthWrite={false} />
+              <meshBasicMaterial color="#00e5ff" transparent opacity={0.9} blending={THREE.AdditiveBlending} depthWrite={false} />
             </mesh>
           </>
         )}
@@ -1610,7 +1614,7 @@ export function VehicleRig({
             </mesh>
             <mesh position={[-0.3, 1.32, -0.32]}>
               <boxGeometry args={[0.36, 0.08, 0.2]} />
-              <meshStandardNodeMaterial color="#ff2a44" emissive="#ff2a44" emissiveIntensity={4.5} />
+              <meshStandardMaterial color="#ff2a44" emissive="#ff2a44" emissiveIntensity={4.5} />
             </mesh>
           </group>
         )}

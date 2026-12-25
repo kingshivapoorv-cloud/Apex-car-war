@@ -1,5 +1,5 @@
 import { useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
 import { speedBlurBridge } from './SpeedBlurOverlay';
 
@@ -65,7 +65,7 @@ export function WindRushLines({
   return (
     <instancedMesh ref={meshRef} args={[undefined, undefined, RIBBON_COUNT]} frustumCulled={false} visible={false}>
       <boxGeometry args={[1, 1, 1]} />
-      <meshBasicNodeMaterial
+      <meshBasicMaterial
         color="#d8f8ff"
         transparent
         opacity={0.48}

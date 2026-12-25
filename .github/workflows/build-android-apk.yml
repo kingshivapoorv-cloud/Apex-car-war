@@ -1,0 +1,87 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Build production web bundle
+        run: npm run build
+
+      - name: Ensure Capacitor packages are available
+        run: |
+          if [ ! -d "node_modules/@capacitor/core" ] || [ ! -d "node_modules/@capacitor/android" ]; then
+            npm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
+          fi
+
+      - name: Initialize Android project if missing
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+
+      - name: Sync web assets to Android
+        run: npx cap sync android
+
+      - name: Enforce hardware acceleration and sensorLandscape in AndroidManifest.xml
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            let xml = fs.readFileSync(p, "utf8");
+            if (!xml.includes("android:hardwareAccelerated=")) {
+              xml = xml.replace("<application", "<application android:hardwareAccelerated=\"true\"");
+            } else {
+              xml = xml.replace(/android:hardwareAccelerated="[^"]*"/, "android:hardwareAccelerated=\"true\"");
+            }
+            xml = xml.replace(/(<activity[^>]*android:name="\.MainActivity"[^>]*?)(\s*\/?>)/, (m, head, tail) => {
+              let out = head;
+              if (!out.includes("android:screenOrientation=")) {
+                out += " android:screenOrientation=\"sensorLandscape\"";
+              } else {
+                out = out.replace(/android:screenOrientation="[^"]*"/, "android:screenOrientation=\"sensorLandscape\"");
+              }
+              if (!out.includes("android:hardwareAccelerated=")) {
+                out += " android:hardwareAccelerated=\"true\"";
+              }
+              return out + tail;
+            });
+            fs.writeFileSync(p, xml, "utf8");
+          ' "$MANIFEST"
+          grep -E "hardwareAccelerated|screenOrientation" "$MANIFEST"
+
+      - name: Compile debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload app-debug.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk

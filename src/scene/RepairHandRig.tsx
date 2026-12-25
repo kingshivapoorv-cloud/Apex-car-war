@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
 
 export interface RepairHandRefs {
@@ -12,8 +12,8 @@ export interface RepairHandRefs {
 
 export interface RepairHandRigProps {
   refs: RepairHandRefs;
-  carbonMat: THREE.MeshStandardNodeMaterial;
-  chromeMat: THREE.MeshStandardNodeMaterial;
+  carbonMat: THREE.MeshStandardMaterial;
+  chromeMat: THREE.MeshStandardMaterial;
 }
 
 function damp(cur: number, target: number, rate: number, dt: number): number {
@@ -45,26 +45,26 @@ export function RepairHandRig({ refs, carbonMat, chromeMat }: RepairHandRigProps
   });
 
   const mats = useMemo(() => {
-    const housing = new THREE.MeshStandardNodeMaterial();
+    const housing = new THREE.MeshStandardMaterial();
     housing.color.set('#202630');
     housing.metalness = 0.86;
     housing.roughness = 0.28;
 
-    const accentTrim = new THREE.MeshStandardNodeMaterial();
+    const accentTrim = new THREE.MeshStandardMaterial();
     accentTrim.color.set('#0284c7');
     accentTrim.emissive.set('#00e5ff');
     accentTrim.emissiveIntensity = 1.6;
     accentTrim.metalness = 0.6;
     accentTrim.roughness = 0.25;
 
-    const plasmaCore = new THREE.MeshBasicNodeMaterial();
+    const plasmaCore = new THREE.MeshBasicMaterial();
     plasmaCore.color.set('#e0faff');
     plasmaCore.transparent = true;
     plasmaCore.opacity = 0.96;
     plasmaCore.blending = THREE.AdditiveBlending;
     plasmaCore.depthWrite = false;
 
-    const plasmaHalo = new THREE.MeshBasicNodeMaterial();
+    const plasmaHalo = new THREE.MeshBasicMaterial();
     plasmaHalo.color.set('#00e5ff');
     plasmaHalo.transparent = true;
     plasmaHalo.opacity = 0.72;

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame, useThree } from '@react-three/fiber';
 import {
   getCinematicDayPhase,
@@ -66,18 +66,18 @@ export function DayNightSky() {
   const starGeo = useMemo(() => createStarfieldGeometry(650), []);
 
   const mats = useMemo(() => {
-    const skyMat = new THREE.MeshBasicNodeMaterial();
+    const skyMat = new THREE.MeshBasicMaterial();
     skyMat.map = skyBundle.tex;
     skyMat.side = THREE.BackSide;
     skyMat.depthWrite = false;
     skyMat.fog = false;
 
-    const sunMat = new THREE.MeshBasicNodeMaterial();
+    const sunMat = new THREE.MeshBasicMaterial();
     sunMat.color.set('#fff3c4');
     sunMat.fog = false;
     sunMat.depthWrite = false;
 
-    const moonMat = new THREE.MeshBasicNodeMaterial();
+    const moonMat = new THREE.MeshBasicMaterial();
     moonMat.map = getCrescentMoonTexture();
     moonMat.transparent = true;
     moonMat.fog = false;

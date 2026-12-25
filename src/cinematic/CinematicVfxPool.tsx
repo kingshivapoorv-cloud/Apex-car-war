@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
 import { getCinematicTextures } from './CinematicTextures';
 
@@ -530,7 +530,7 @@ export const CinematicVfxPool = forwardRef<CinematicVfxApi>((_, ref) => {
         args={[shardGeo, undefined, SHARD_POOL]}
         frustumCulled={false}
       >
-        <meshStandardNodeMaterial color="#4b5563" roughness={0.78} metalness={0.45} />
+        <meshStandardMaterial color="#4b5563" roughness={0.78} metalness={0.45} />
       </instancedMesh>
     </group>
   );

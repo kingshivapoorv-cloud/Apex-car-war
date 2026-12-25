@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
 
 export const SWARM_CAR_COUNT = 120;
@@ -62,15 +62,15 @@ export function ClimaxSwarmFleet({ swarmRef, heroXRef, heroZRef }: ClimaxSwarmFl
   }, []);
 
   const mats = useMemo(() => {
-    const bodyMat = new THREE.MeshStandardNodeMaterial();
+    const bodyMat = new THREE.MeshStandardMaterial();
     bodyMat.color.set('#141820');
     bodyMat.metalness = 0.78;
     bodyMat.roughness = 0.28;
 
-    const headlightMat = new THREE.MeshBasicNodeMaterial();
+    const headlightMat = new THREE.MeshBasicMaterial();
     headlightMat.color.set('#ff1c30');
 
-    const tracerMat = new THREE.MeshBasicNodeMaterial();
+    const tracerMat = new THREE.MeshBasicMaterial();
     tracerMat.color.set('#ff2a40');
     tracerMat.transparent = true;
     tracerMat.opacity = 0.92;

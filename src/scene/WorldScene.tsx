@@ -1,5 +1,6 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { Canvas, extend, useFrame, useThree } from '@react-three/fiber';
 import { OrbitControls } from '@react-three/drei';
 import {
@@ -120,19 +121,20 @@ import {
   speedBlurBridge,
 } from '../vfx/SpeedBlurOverlay';
 import { WindRushLines } from '../vfx/WindRushLines';
+import { resolveLocalFirstAssetUrl, tryLockLandscapeOrientation } from '../engine/localAssetLoader';
 
-// Register Three.js WebGPU NodeMaterials for R3F JSX tags
+// Register Three.js standard WebGL2 materials for R3F JSX tags
 extend({
-  MeshStandardNodeMaterial: THREE.MeshStandardNodeMaterial,
-  MeshPhysicalNodeMaterial: THREE.MeshPhysicalNodeMaterial,
-  MeshBasicNodeMaterial: THREE.MeshBasicNodeMaterial,
+  MeshStandardMaterial: THREE.MeshStandardMaterial,
+  MeshPhysicalMaterial: THREE.MeshPhysicalMaterial,
+  MeshBasicMaterial: THREE.MeshBasicMaterial,
 });
 
 declare module '@react-three/fiber' {
   interface ThreeElements {
-    meshStandardNodeMaterial: Record<string, unknown>;
-    meshPhysicalNodeMaterial: Record<string, unknown>;
-    meshBasicNodeMaterial: Record<string, unknown>;
+    meshStandardMaterial: Record<string, unknown>;
+    meshPhysicalMaterial: Record<string, unknown>;
+    meshBasicMaterial: Record<string, unknown>;
   }
 }
 
@@ -304,43 +306,49 @@ function loadRoadTexturesOnce(isSoftwareGl: boolean): Promise<{
   normal: THREE.Texture;
   fallback: boolean;
 }> {
-  return new Promise((resolve) => {
-    const loader = new THREE.TextureLoader();
-    loader.setCrossOrigin('anonymous');
+  return (async () => {
+    const [colorUrl, normalUrl] = await Promise.all([
+      resolveLocalFirstAssetUrl('roadColor'),
+      resolveLocalFirstAssetUrl('roadNormal'),
+    ]);
+    return new Promise((resolve) => {
+      const loader = new THREE.TextureLoader();
+      loader.setCrossOrigin('anonymous');
 
-    let colorTex: THREE.Texture | null = null;
-    let normalTex: THREE.Texture | null = null;
-    let settled = false;
-    let done = 0;
+      let colorTex: THREE.Texture | null = null;
+      let normalTex: THREE.Texture | null = null;
+      let settled = false;
+      let done = 0;
 
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      if (!ok || !colorTex || !normalTex) {
-        resolve({
-          color: getProceduralAsphaltColorMap(),
-          normal: getProceduralAsphaltNormalMap(),
-          fallback: true,
-        });
-        return;
-      }
-      const maxAniso = isSoftwareGl ? 1 : 16;
-      colorTex.colorSpace = THREE.SRGBColorSpace;
-      colorTex.wrapS = THREE.RepeatWrapping;
-      colorTex.wrapT = THREE.RepeatWrapping;
-      colorTex.anisotropy = maxAniso;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (!ok || !colorTex || !normalTex) {
+          resolve({
+            color: getProceduralAsphaltColorMap(),
+            normal: getProceduralAsphaltNormalMap(),
+            fallback: true,
+          });
+          return;
+        }
+        const maxAniso = isSoftwareGl ? 1 : 8;
+        colorTex.colorSpace = THREE.SRGBColorSpace;
+        colorTex.wrapS = THREE.RepeatWrapping;
+        colorTex.wrapT = THREE.RepeatWrapping;
+        colorTex.anisotropy = maxAniso;
 
-      normalTex.colorSpace = THREE.NoColorSpace;
-      normalTex.wrapS = THREE.RepeatWrapping;
-      normalTex.wrapT = THREE.RepeatWrapping;
-      normalTex.anisotropy = maxAniso;
+        normalTex.colorSpace = THREE.NoColorSpace;
+        normalTex.wrapS = THREE.RepeatWrapping;
+        normalTex.wrapT = THREE.RepeatWrapping;
+        normalTex.anisotropy = maxAniso;
 
-      resolve({ color: colorTex, normal: normalTex, fallback: false });
-    };
+        resolve({ color: colorTex, normal: normalTex, fallback: false });
+      };
 
-    loader.load(ROAD_COLOR_URL, (t) => { colorTex = t; if (++done === 2) finish(true); }, undefined, () => finish(false));
-    loader.load(ROAD_NORMAL_URL, (t) => { normalTex = t; if (++done === 2) finish(true); }, undefined, () => finish(false));
-  });
+      loader.load(colorUrl, (t) => { colorTex = t; if (++done === 2) finish(true); }, undefined, () => finish(false));
+      loader.load(normalUrl, (t) => { normalTex = t; if (++done === 2) finish(true); }, undefined, () => finish(false));
+    });
+  })();
 }
 
 // Studio PMREM Environment Reflections
@@ -371,10 +379,23 @@ function StudioEnvironment({ envIntensity, ready }: { envIntensity: number; read
       disposables.push(g, m);
     }
 
-    let envRT: THREE.RenderTarget | null = null;
+    let envRT: THREE.WebGLRenderTarget | null = null;
+    let roomEnv: THREE.Scene | null = null;
     try {
-      const pmrem = new THREE.PMREMGenerator(gl as unknown as THREE.WebGPURenderer);
-      envRT = pmrem.fromScene(envScene, 0.04);
+      const pmrem = new THREE.PMREMGenerator(gl);
+      pmrem.compileEquirectangularShader();
+      roomEnv = new RoomEnvironment();
+      // Merge warm golden storm-break highlight strips into RoomEnvironment for glossy metallic car & palace sheen
+      for (const st of strips) {
+        const g = new THREE.PlaneGeometry(st.size[0], st.size[1]);
+        const m = new THREE.MeshBasicMaterial({ color: st.color, side: THREE.DoubleSide });
+        const mesh = new THREE.Mesh(g, m);
+        mesh.position.set(...st.pos);
+        mesh.rotation.set(...st.rot);
+        roomEnv.add(mesh);
+        disposables.push(g, m);
+      }
+      envRT = pmrem.fromScene(roomEnv, 0.04);
       scene.environment = envRT.texture;
       pmrem.dispose();
     } catch {
@@ -383,6 +404,7 @@ function StudioEnvironment({ envIntensity, ready }: { envIntensity: number; read
     return () => {
       disposables.forEach((d) => d.dispose());
       if (envRT) envRT.dispose();
+      roomEnv = null;
     };
   }, [gl, scene, ready]);
 
@@ -553,7 +575,7 @@ function CollisionSparksPool({ queueRef }: { queueRef: { current: SparkTrigger[]
   return (
     <instancedMesh ref={meshRef} args={[undefined, undefined, count]} frustumCulled={false}>
       <boxGeometry args={[1, 1, 1]} />
-      <meshBasicNodeMaterial color="#ff9d2e" blending={THREE.AdditiveBlending} depthWrite={false} />
+      <meshBasicMaterial color="#ff9d2e" blending={THREE.AdditiveBlending} depthWrite={false} />
     </instancedMesh>
   );
 }
@@ -3251,7 +3273,7 @@ function SprintOneRig({
             visible={false}
           >
             <cylinderGeometry args={[1, 1, 1, 6]} />
-            <meshBasicNodeMaterial color="#ff1a35" transparent opacity={0.78} blending={THREE.AdditiveBlending} depthWrite={false} />
+            <meshBasicMaterial color="#ff1a35" transparent opacity={0.78} blending={THREE.AdditiveBlending} depthWrite={false} />
           </mesh>
           <mesh
             ref={(el) => { rocketeerRingRefs.current[idx] = el; }}
@@ -3259,7 +3281,7 @@ function SprintOneRig({
             visible={false}
           >
             <ringGeometry args={[3.4, 4.2, 24]} />
-            <meshBasicNodeMaterial color="#facc15" transparent opacity={0.82} blending={THREE.AdditiveBlending} depthWrite={false} side={THREE.DoubleSide} />
+            <meshBasicMaterial color="#facc15" transparent opacity={0.82} blending={THREE.AdditiveBlending} depthWrite={false} side={THREE.DoubleSide} />
           </mesh>
         </group>
       ))}
@@ -3267,13 +3289,13 @@ function SprintOneRig({
       {/* Glowing Amber-White Vulcan & Crimson Enemy Tracers */}
       <instancedMesh ref={tracersMeshRef} args={[undefined, undefined, TRACER_POOL]} frustumCulled={false}>
         <cylinderGeometry args={[1, 1, 1, 6]} />
-        <meshBasicNodeMaterial color="#fde047" blending={THREE.AdditiveBlending} depthWrite={false} />
+        <meshBasicMaterial color="#fde047" blending={THREE.AdditiveBlending} depthWrite={false} />
       </instancedMesh>
 
       {/* Swarm Homing Rockets */}
       <instancedMesh ref={missilesMeshRef} args={[undefined, undefined, MISSILE_POOL]} frustumCulled={false}>
         <coneGeometry args={[1, 2.2, 6]} />
-        <meshBasicNodeMaterial color="#ffedd5" blending={THREE.AdditiveBlending} depthWrite={false} />
+        <meshBasicMaterial color="#ffedd5" blending={THREE.AdditiveBlending} depthWrite={false} />
       </instancedMesh>
 
       {/* Sprint 2 GPU-Budgeted Destruction FX, Lightning Bolts, Soft-Sprite Explosions & 24-Body Rapier Debris */}
@@ -3306,7 +3328,7 @@ function SprintOneRig({
   );
 }
 
-// Software-WebGL frame pacer compatible with WebGPURenderer (WebGL2 fallback backend)
+// Software-WebGL frame pacer compatible with pure highp WebGL2 renderer
 function SoftwareGlPacer() {
   const { gl, invalidate } = useThree();
   const pendingRef = useRef(false);
@@ -3316,10 +3338,9 @@ function SoftwareGlPacer() {
   const scheduleAfterFrame = useCallback(() => {
     if (!aliveRef.current || pendingRef.current) return;
     pendingRef.current = true;
-    const rawCtx =
-      typeof gl.getContext === 'function'
-        ? (gl.getContext() as WebGL2RenderingContext | null)
-        : ((gl as unknown as { backend?: { gl?: WebGL2RenderingContext } }).backend?.gl ?? null);
+    const rawCtx = typeof gl.getContext === 'function'
+      ? (gl.getContext() as WebGL2RenderingContext | null)
+      : null;
 
     const queueNext = () => {
       timerRef.current = window.setTimeout(() => {
@@ -3404,6 +3425,7 @@ export function WorldScene() {
   // 360-degree Finger-Swipe & Mouse-Drag Orbit Handler on open canvas
   const dragPtrRef = useRef<{ id: number; x: number; y: number } | null>(null);
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    tryLockLandscapeOrientation();
     const store = useGameStore.getState();
     if (store.gameMode !== 'LIVE_GAMEPLAY' || store.phase !== 'playing' || store.photoMode || store.garageOpen) return;
     if (e.button === 0 && e.pointerType === 'mouse') {
@@ -3448,6 +3470,12 @@ export function WorldScene() {
     };
   }, [isSoftwareGl]);
 
+  const isTouchDevice = useMemo(
+    () => typeof window !== 'undefined' && (window.matchMedia?.('(pointer: coarse)').matches || 'ontouchstart' in window || /Android/i.test(navigator.userAgent)),
+    []
+  );
+  const targetDpr = isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, isTouchDevice ? 1.15 : 1.25);
+
   return (
     <div
       className="fixed inset-0 w-full h-full z-0"
@@ -3459,27 +3487,26 @@ export function WorldScene() {
     >
       <Canvas
         shadows={false}
-        dpr={isSoftwareGl ? 1 : [1, 1.25]}
+        dpr={targetDpr}
         frameloop={frameloop}
         camera={{ fov: 48, near: 0.25, far: 1850, position: [0, 1.45, 16.5] }}
         gl={(props) => {
-          const renderer = new THREE.WebGPURenderer({
+          const renderer = new THREE.WebGLRenderer({
             canvas: props.canvas as HTMLCanvasElement,
-            antialias: !isSoftwareGl,
+            antialias: false,
             powerPreference: 'high-performance',
             alpha: false,
             stencil: false,
+            depth: true,
+            precision: 'highp',
           });
+          renderer.setPixelRatio(targetDpr);
+          renderer.outputColorSpace = THREE.SRGBColorSpace;
           renderer.toneMapping = THREE.ACESFilmicToneMapping;
           renderer.toneMappingExposure = 1.08;
-          renderer.shadowMap.type = THREE.PCFShadowMap;
-          renderer.init().then(() => {
-            const backendObj = renderer.backend as { isWebGPUBackend?: boolean } | undefined;
-            const label = backendObj?.isWebGPUBackend === true ? 'WEBGPU' : 'WEBGL2 FALLBACK';
-            useGameStore.getState().setGpuBackend(label);
-            setFrameloop(isSoftwareGl ? 'demand' : 'always');
-          }).catch(() => {
-            useGameStore.getState().setGpuBackend('WEBGL2 FALLBACK');
+          renderer.shadowMap.enabled = false;
+          useGameStore.getState().setGpuBackend('WEBGL2 HIGHP');
+          queueMicrotask(() => {
             setFrameloop(isSoftwareGl ? 'demand' : 'always');
           });
           return renderer;

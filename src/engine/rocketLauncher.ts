@@ -49,7 +49,12 @@ export function createRocketLauncherState(): RocketLauncherState {
 }
 
 export const ROCKET_OVERDRIVE_HOLD_S = 0.55;
+export const ROCKET_OVERDRIVE_STAGGER_S = 0.025; // 25 ms per rocket across all 6 tubes!
 export const ROCKET_OVERDRIVE_TRAUMA = 0.95;
+
+export function computeOverdriveLaunchSchedule(tubeIndices: number[]): Array<{ tube: number; delayS: number }> {
+  return tubeIndices.map((tube, idx) => ({ tube, delayS: idx * ROCKET_OVERDRIVE_STAGGER_S }));
+}
 
 export function fireAllSixRockets(state: RocketLauncherState): {
   fired: boolean;

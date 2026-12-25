@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
 import { VULCAN_SPRING } from '../engine/weaponPhysics';
 
@@ -123,21 +123,21 @@ export function SharedBallisticsPool({ apiRef }: SharedBallisticsPoolProps) {
     );
     const shellGeo = new THREE.CylinderGeometry(0.032, 0.034, 0.14, 6);
 
-    const coreMat = new THREE.MeshBasicNodeMaterial();
+    const coreMat = new THREE.MeshBasicMaterial();
     coreMat.color.set('#fffbe8');
     coreMat.transparent = true;
     coreMat.opacity = 0.98;
     coreMat.depthWrite = false;
     coreMat.blending = THREE.AdditiveBlending;
 
-    const haloMat = new THREE.MeshBasicNodeMaterial();
+    const haloMat = new THREE.MeshBasicMaterial();
     haloMat.color.set('#ffaa2b');
     haloMat.transparent = true;
     haloMat.opacity = 0.56;
     haloMat.depthWrite = false;
     haloMat.blending = THREE.AdditiveBlending;
 
-    const shellMat = new THREE.MeshStandardNodeMaterial();
+    const shellMat = new THREE.MeshStandardMaterial();
     shellMat.color.set('#eab308');
     shellMat.emissive.set('#854d0e');
     shellMat.emissiveIntensity = 0.35;

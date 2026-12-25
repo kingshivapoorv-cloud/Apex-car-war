@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame, useThree } from '@react-three/fiber';
 import {
   TOTAL_CINEMATIC_DURATION,
@@ -104,6 +104,7 @@ export function EntryCinematicDirector({
   const underglowColor = useGameStore((s) => s.underglowColor);
   const modelAlign = useGameStore((s) => s.modelAlign);
   const cinematicResetSignal = useGameStore((s) => s.cinematicResetSignal);
+  const cinematicSeekSignal = useGameStore((s) => s.cinematicSeekSignal);
 
   const texPack = useMemo(() => getCinematicTextures(), []);
   const vfxRef = useRef<CinematicVfxApi>(null);
@@ -289,6 +290,24 @@ export function EntryCinematicDirector({
     applyStage('monument');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cinematicResetSignal]);
+
+  useEffect(() => {
+    const targetSec = useGameStore.getState().pendingCinematicSeekSec;
+    if (targetSec === null || targetSec === undefined) return;
+    clockRef.current =
+      ((targetSec % TOTAL_CINEMATIC_DURATION) + TOTAL_CINEMATIC_DURATION) % TOTAL_CINEMATIC_DURATION;
+    firedEventsRef.current.clear();
+    lastAudioCueRef.current = '';
+    vfxRef.current?.clear();
+    sharedBallisticsRef.current?.reset();
+    resetCameraTrauma(traumaStateRef.current);
+    collapseFiredRef.current = false;
+    structuralBridge.api?.resetAll();
+    const s = sampleCinematic(clockRef.current);
+    applyStage(s.stage);
+    useGameStore.getState().clearPendingCinematicSeek();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cinematicSeekSignal]);
 
   useEffect(() => {
     const win = window as unknown as {
@@ -785,7 +804,7 @@ export function EntryCinematicDirector({
     if (damageScorchRef.current) {
       const scFactor = frame.repair.active ? hoodSmokeScaleRef.current : 1.0;
       damageScorchRef.current.visible = frame.hero.damageLevel * scFactor > 0.06;
-      const mat = damageScorchRef.current.material as THREE.MeshBasicNodeMaterial;
+      const mat = damageScorchRef.current.material as THREE.MeshBasicMaterial;
       if (mat) mat.opacity = Math.min(0.88, frame.hero.damageLevel * scFactor * 0.92);
     }
     if (flickerLightRef.current) {
@@ -1009,7 +1028,7 @@ export function EntryCinematicDirector({
       <group ref={heroGroupRef} position={[0, 0, -12.5]}>
         <mesh position={[0, 0.04, 0]} rotation={[-Math.PI / 2, 0, 0]}>
           <planeGeometry args={[3.4, 6.2]} />
-          <meshBasicNodeMaterial
+          <meshBasicMaterial
             map={texPack.contactShadowColor}
             transparent
             opacity={0.78}
@@ -1025,7 +1044,7 @@ export function EntryCinematicDirector({
           visible={false}
         >
           <planeGeometry args={[1.35, 1.9]} />
-          <meshBasicNodeMaterial
+          <meshBasicMaterial
             map={texPack.smokeTex}
             color="#0b0d11"
             transparent
@@ -1047,7 +1066,7 @@ export function EntryCinematicDirector({
         {/* Diegetic Cyan Nose-to-Tail Auto-Repair Scan Wave (Shot 8) */}
         <mesh ref={scanWaveRef} position={[0, 0.92, 0]} visible={false}>
           <boxGeometry args={[2.35, 1.35, 0.14]} />
-          <meshBasicNodeMaterial color="#00e5ff" transparent opacity={0.55} blending={THREE.AdditiveBlending} depthWrite={false} />
+          <meshBasicMaterial color="#00e5ff" transparent opacity={0.55} blending={THREE.AdditiveBlending} depthWrite={false} />
         </mesh>
 
         {/* Cyan Underglow Restoration Surge Light (Shot 9C+) */}
@@ -1097,7 +1116,7 @@ export function EntryCinematicDirector({
           visible={false}
         >
           <boxGeometry args={[1, 1, 1]} />
-          <meshBasicNodeMaterial color="#7deeff" transparent opacity={0.95} blending={THREE.AdditiveBlending} depthWrite={false} />
+          <meshBasicMaterial color="#7deeff" transparent opacity={0.95} blending={THREE.AdditiveBlending} depthWrite={false} />
         </mesh>
       ))}
 
@@ -1112,15 +1131,15 @@ export function EntryCinematicDirector({
         >
           <mesh rotation={[Math.PI / 2, 0, 0]}>
             <cylinderGeometry args={[0.11, 0.11, 1.35, 8]} />
-            <meshStandardNodeMaterial color="#64748b" metalness={0.85} roughness={0.25} />
+            <meshStandardMaterial color="#64748b" metalness={0.85} roughness={0.25} />
           </mesh>
           <mesh position={[0, 0, 0.85]} rotation={[Math.PI / 2, 0, 0]}>
             <coneGeometry args={[0.12, 0.45, 8]} />
-            <meshStandardNodeMaterial color="#ef4444" emissive="#dc2626" emissiveIntensity={2.8} />
+            <meshStandardMaterial color="#ef4444" emissive="#dc2626" emissiveIntensity={2.8} />
           </mesh>
           <mesh position={[0, 0, -1.15]} rotation={[-Math.PI / 2, 0, 0]}>
             <coneGeometry args={[0.24, 1.15, 8]} />
-            <meshBasicNodeMaterial color="#ffb020" transparent opacity={0.92} blending={THREE.AdditiveBlending} depthWrite={false} />
+            <meshBasicMaterial color="#ffb020" transparent opacity={0.92} blending={THREE.AdditiveBlending} depthWrite={false} />
           </mesh>
         </group>
       ))}
@@ -1136,7 +1155,7 @@ export function EntryCinematicDirector({
         >
           <mesh position={[0, 0.04, 0]} rotation={[-Math.PI / 2, 0, 0]}>
             <planeGeometry args={[3.4, 6.2]} />
-            <meshBasicNodeMaterial
+            <meshBasicMaterial
               map={texPack.contactShadowColor}
               transparent
               opacity={0.72}
@@ -1177,14 +1196,14 @@ export function EntryCinematicDirector({
           {preset.label === 'rammer' && (
             <mesh position={[0, 0.45, 2.55]}>
               <boxGeometry args={[2.55, 0.72, 0.65]} />
-              <meshStandardNodeMaterial color="#f97316" metalness={0.55} roughness={0.38} />
+              <meshStandardMaterial color="#f97316" metalness={0.55} roughness={0.38} />
             </mesh>
           )}
           {/* Elevated Rear Missile Battery for Amber Siege Rocketeer */}
           {preset.label === 'rocketeer' && (
             <mesh position={[0, 1.55, -0.85]}>
               <boxGeometry args={[1.4, 0.65, 1.25]} />
-              <meshStandardNodeMaterial color="#fbbf24" metalness={0.62} roughness={0.36} />
+              <meshStandardMaterial color="#fbbf24" metalness={0.62} roughness={0.36} />
             </mesh>
           )}
           {/* Tall Crackling Purple Roof Tesla Coils for Violet Volt Stalker Boss */}
@@ -1192,11 +1211,11 @@ export function EntryCinematicDirector({
             <group position={[0, 1.45, -0.35]}>
               <mesh position={[-0.45, 0.55, 0]}>
                 <cylinderGeometry args={[0.09, 0.14, 1.2, 8]} />
-                <meshBasicNodeMaterial color="#c084fc" />
+                <meshBasicMaterial color="#c084fc" />
               </mesh>
               <mesh position={[0.45, 0.55, 0]}>
                 <cylinderGeometry args={[0.09, 0.14, 1.2, 8]} />
-                <meshBasicNodeMaterial color="#c084fc" />
+                <meshBasicMaterial color="#c084fc" />
               </mesh>
             </group>
           )}

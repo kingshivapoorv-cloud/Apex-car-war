@@ -1,29 +1,4 @@
-import * as THREE from 'three/webgpu';
-import {
-  Fn,
-  abs,
-  cameraPosition,
-  clamp,
-  color,
-  dot,
-  float,
-  mix,
-  normalMap,
-  normalWorld,
-  normalize,
-  positionLocal,
-  positionWorld,
-  pow,
-  reflect,
-  sin,
-  smoothstep,
-  texture,
-  time,
-  uniform,
-  uv,
-  vec2,
-  vec3,
-} from 'three/tsl';
+import * as THREE from 'three';
 import type { PaintProfile, RimFinishId } from '../store/gameStore';
 
 // 8 curated luxury factory finishes (zero pure primaries)
@@ -152,14 +127,13 @@ export function hslToThreeColor(
   return target.setHSL(hue, sat, lig);
 }
 
-// Shared live TSL uniforms updated inside useFrame (zero shader rebuilds, zero GC)
 function createVelocityUniforms() {
   return {
-    uSpeed: uniform(0),
-    uDist: uniform(0),
-    uTunnelMix: uniform(0),
-    uRainWetness: uniform(0.28),
-    uAccentColor: uniform(new THREE.Color('#00e5ff')),
+    uSpeed: { value: 0 },
+    uDist: { value: 0 },
+    uTunnelMix: { value: 0 },
+    uRainWetness: { value: 0.28 },
+    uAccentColor: { value: new THREE.Color('#00e5ff') },
   };
 }
 
@@ -498,75 +472,27 @@ export function getProceduralAsphaltNormalMap(): THREE.CanvasTexture {
   return tex;
 }
 
-// Section 3.1 & 3.2: TSL MeshPhysicalNodeMaterial car paint with velocity-coupled
-// scrolling overhead light-strip reflections & Fresnel modulation in emissiveNode.
+// Pure WebGL2 MeshPhysicalMaterial car paint tuned for startup PMREMGenerator RoomEnvironment
 export function createCarPaintNodeMaterial(
   profile: PaintProfile,
   enableVelocityBands = true
-): THREE.MeshPhysicalNodeMaterial {
-  const u = getSharedVelocityUniforms();
-  const mat = new THREE.MeshPhysicalNodeMaterial();
+): THREE.MeshPhysicalMaterial {
+  const mat = new THREE.MeshPhysicalMaterial();
   mat.color.copy(hslToThreeColor(profile.h, profile.s, profile.l));
-  mat.clearcoat = 1.0;
+  mat.clearcoat = profile.clearcoat ?? 1.0;
   mat.clearcoatRoughness = 0.05;
-  mat.metalness = 0.85;
-  mat.roughness = 0.18;
-  mat.envMapIntensity = 1.85;
-
-  if (enableVelocityBands) {
-    const velocityReflection = Fn(() => {
-      const N = normalize(normalWorld);
-      const V = normalize(cameraPosition.sub(positionWorld));
-      const R = reflect(V.negate(), N);
-
-      // Fresnel term: bright horizon and tunnel strips glide cleanly over curved fenders/hood
-      const ndv = abs(dot(N, V));
-      const fresnel = pow(clamp(float(1.0).sub(ndv), 0.0, 1.0), float(3.2));
-
-      // Scrolling overhead light strips along reflected Z and Y bands driven by uDist
-      const speedNorm = clamp(u.uSpeed.div(78.0), 0.0, 1.25);
-      const scrollPhase = u.uDist.mul(0.24).add(time.mul(0.35));
-
-      const zBand = smoothstep(
-        0.58,
-        0.96,
-        sin(R.z.mul(14.0).add(scrollPhase))
-      );
-      const yBand = smoothstep(
-        0.2,
-        0.92,
-        sin(R.y.mul(9.0).sub(scrollPhase.mul(0.65)).add(R.x.mul(3.5)))
-      );
-      const upwardMask = smoothstep(-0.15, 0.55, R.y);
-
-      const bandIntensity = zBand
-        .mul(0.75)
-        .add(yBand.mul(0.45))
-        .mul(upwardMask);
-
-      // Base sheen keeps showcase looking sleek at rest; intensifies sharply with speed & tunnel
-      const envBoost = float(0.24)
-        .add(speedNorm.mul(0.85))
-        .add(u.uTunnelMix.mul(1.75));
-
-      const skyStripColor = mix(
-        vec3(0.92, 0.96, 1.0),
-        u.uAccentColor,
-        u.uTunnelMix.mul(0.72).add(0.18)
-      );
-
-      const rimGlow = fresnel.mul(float(0.12).add(u.uTunnelMix.mul(0.28)));
-      return skyStripColor.mul(fresnel.mul(bandIntensity).mul(envBoost).add(rimGlow));
-    });
-
-    mat.emissiveNode = velocityReflection();
+  mat.metalness = profile.metalness ?? 0.85;
+  mat.roughness = profile.roughness ?? 0.18;
+  mat.envMapIntensity = enableVelocityBands ? 1.75 : 1.45;
+  if (profile.iridescence > 0) {
+    mat.iridescence = profile.iridescence;
+    mat.iridescenceIOR = profile.iridescenceIOR || 1.5;
   }
-
   return mat;
 }
 
 export function applyProfileToNodeMaterial(
-  mat: THREE.MeshPhysicalNodeMaterial,
+  mat: THREE.MeshPhysicalMaterial,
   profile: PaintProfile
 ): void {
   hslToThreeColor(profile.h, profile.s, profile.l, mat.color);
@@ -579,61 +505,24 @@ export function applyProfileToNodeMaterial(
   mat.needsUpdate = true;
 }
 
-// Section 3.3: TSL wet asphalt highway material with road_color.jpg + road_normal.jpg,
-// procedural tire-lane polish bands along U, and uRainWetness roughness modulation (0.74 -> 0.14).
+// Pure WebGL2 wet asphalt highway material with road_color.jpg + road_normal.jpg
 export function createWetAsphaltNodeMaterial(
   colorTex: THREE.Texture,
   normalTex: THREE.Texture
-): THREE.MeshStandardNodeMaterial {
-  const u = getSharedVelocityUniforms();
-  const mat = new THREE.MeshStandardNodeMaterial();
-  mat.metalness = 0.24;
-  mat.envMapIntensity = 1.65;
-
-  const uvNode = uv();
-  const colorSample = texture(colorTex, uvNode);
-  mat.colorNode = colorSample.rgb.mul(mix(float(1.0), float(0.68), u.uRainWetness));
-  mat.normalNode = normalMap(texture(normalTex, uvNode), vec2(0.85, 0.85));
-
-  // Procedural tire-lane polish bands across the 4 highway lanes (U = 0..1)
-  const asphaltRoughness = Fn(() => {
-    const ux = uvNode.x;
-    const uy = uvNode.y;
-
-    // 4-lane tire tracks slightly polished smoother than center mineral asphalt
-    const trackPattern = abs(sin(ux.mul(Math.PI * 8.0)));
-    const tirePolish = float(1.0).sub(smoothstep(0.08, 0.65, trackPattern));
-
-    // Puddle patch variation along road length
-    const puddleWave = sin(uy.mul(0.85).add(ux.mul(5.2)))
-      .mul(sin(uy.mul(0.37).sub(ux.mul(8.6))))
-      .mul(0.5)
-      .add(0.5);
-    const puddleMask = smoothstep(0.45, 0.85, puddleWave).mul(u.uRainWetness);
-
-    const dryRough = mix(float(0.74), float(0.56), tirePolish);
-    const wetRough = mix(float(0.28), float(0.14), clamp(tirePolish.mul(0.55).add(puddleMask.mul(0.75)), 0.0, 1.0));
-    return mix(dryRough, wetRough, u.uRainWetness);
-  });
-
-  mat.roughnessNode = asphaltRoughness();
-
-  // Subtle wet tunnel reflection strip boost inside Neon Downtown Tunnel
-  const roadTunnelSheen = Fn(() => {
-    const V = normalize(cameraPosition.sub(positionWorld));
-    const N = normalize(normalWorld);
-    const fres = pow(clamp(float(1.0).sub(abs(dot(N, V))), 0.0, 1.0), float(2.8));
-    const strip = smoothstep(0.45, 0.95, sin(positionWorld.x.mul(0.24).add(positionWorld.z.mul(0.24))));
-    const laneGlow = mix(float(0.08), float(0.42), u.uRainWetness).mul(u.uTunnelMix);
-    return color('#00e5ff').mul(fres.mul(strip).mul(laneGlow));
-  });
-  mat.emissiveNode = roadTunnelSheen();
-
+): THREE.MeshStandardMaterial {
+  const mat = new THREE.MeshStandardMaterial();
+  mat.map = colorTex;
+  mat.normalMap = normalTex;
+  mat.normalScale = new THREE.Vector2(0.85, 0.85);
+  mat.color.set('#d2d8e2');
+  mat.metalness = 0.22;
+  mat.roughness = 0.34;
+  mat.envMapIntensity = 1.45;
   return mat;
 }
 
-export function createSmokedGlassMaterial(): THREE.MeshPhysicalNodeMaterial {
-  const mat = new THREE.MeshPhysicalNodeMaterial();
+export function createSmokedGlassMaterial(): THREE.MeshPhysicalMaterial {
+  const mat = new THREE.MeshPhysicalMaterial();
   mat.color.set('#080b10');
   mat.metalness = 0.92;
   mat.roughness = 0.06;
@@ -641,12 +530,12 @@ export function createSmokedGlassMaterial(): THREE.MeshPhysicalNodeMaterial {
   mat.transparent = true;
   mat.clearcoat = 1.0;
   mat.clearcoatRoughness = 0.03;
-  mat.envMapIntensity = 2.2;
+  mat.envMapIntensity = 2.0;
   return mat;
 }
 
-export function createCarbonFiberMaterial(): THREE.MeshPhysicalNodeMaterial {
-  const mat = new THREE.MeshPhysicalNodeMaterial();
+export function createCarbonFiberMaterial(): THREE.MeshPhysicalMaterial {
+  const mat = new THREE.MeshPhysicalMaterial();
   mat.color.set('#ffffff');
   mat.map = getCarbonWeaveTexture();
   mat.metalness = 0.25;
@@ -657,8 +546,8 @@ export function createCarbonFiberMaterial(): THREE.MeshPhysicalNodeMaterial {
   return mat;
 }
 
-export function createTrimCarbonMaterial(): THREE.MeshStandardNodeMaterial {
-  const mat = new THREE.MeshStandardNodeMaterial();
+export function createTrimCarbonMaterial(): THREE.MeshStandardMaterial {
+  const mat = new THREE.MeshStandardMaterial();
   mat.color.set('#141820');
   mat.metalness = 0.35;
   mat.roughness = 0.56;
@@ -666,66 +555,41 @@ export function createTrimCarbonMaterial(): THREE.MeshStandardNodeMaterial {
   return mat;
 }
 
-export function createChromeMaterial(): THREE.MeshStandardNodeMaterial {
-  const mat = new THREE.MeshStandardNodeMaterial();
+export function createChromeMaterial(): THREE.MeshStandardMaterial {
+  const mat = new THREE.MeshStandardMaterial();
   mat.color.set('#dbe2ea');
   mat.metalness = 0.96;
   mat.roughness = 0.08;
-  mat.envMapIntensity = 2.2;
+  mat.envMapIntensity = 2.1;
   return mat;
 }
 
 export interface EnemyMeltMaterialHandle {
-  material: THREE.MeshStandardNodeMaterial;
+  material: THREE.MeshStandardMaterial;
   uMeltPoint: { value: THREE.Vector3 };
   uMeltIntensity: { value: number };
   uScorchMix: { value: number };
 }
 
-// Section 2.3: TSL Thermal Metal Melting on struck Lamborghini body panels:
-// White-hot core -> orange magma -> blackened slag + downward Y-axis vertex droop & ripple sag.
+// Pure WebGL2 enemy panel material with lightweight heat-tint handle (zero TSL shader compile cost)
 export function createEnemyMeltNodeMaterial(
   baseHex: string,
   metalness: number,
   roughness: number
 ): EnemyMeltMaterialHandle {
-  const uMeltPoint = uniform(new THREE.Vector3(0, -100, 0));
-  const uMeltIntensity = uniform(0);
-  const uScorchMix = uniform(0);
+  const uMeltPoint = { value: new THREE.Vector3(0, -100, 0) };
+  const uMeltIntensity = { value: 0 };
+  const uScorchMix = { value: 0 };
 
-  const mat = new THREE.MeshStandardNodeMaterial();
+  const mat = new THREE.MeshStandardMaterial();
   mat.color.set(baseHex);
   mat.metalness = metalness;
   mat.roughness = roughness;
-  mat.envMapIntensity = 1.65;
-
-  const distToHit = positionWorld.sub(uMeltPoint).length();
-  const heatMask = smoothstep(float(1.65), float(0.08), distToHit).mul(uMeltIntensity);
-  const slagMask = smoothstep(float(2.2), float(0.25), distToHit).mul(uScorchMix);
-
-  // Subtle noise-rippled sagging droop on melted panel vertices (localized around hit point)
-  const ripple = sin(positionWorld.x.mul(18.0).add(time.mul(6.0)))
-    .mul(sin(positionWorld.z.mul(16.0).sub(time.mul(4.5))))
-    .mul(0.055);
-  const droopAmount = heatMask.mul(0.28).add(heatMask.mul(ripple));
-  mat.positionNode = positionLocal.sub(vec3(float(0.0), droopAmount, float(0.0)));
-
-  mat.emissiveNode = Fn(() => {
-    const slagCol = vec3(0.04, 0.03, 0.03);
-    const orangeMagma = vec3(2.2, 0.52, 0.06);
-    const whiteHot = vec3(3.8, 3.0, 1.9);
-    const hotGrad = mix(orangeMagma, whiteHot, smoothstep(float(0.35), float(0.92), heatMask));
-    return mix(slagCol, hotGrad, clamp(heatMask.mul(1.25), 0.0, 1.0)).mul(
-      clamp(heatMask.add(slagMask.mul(0.18)), 0.0, 1.0)
-    );
-  })();
-
-  mat.colorNode = Fn(() => {
-    const baseCol = color(baseHex);
-    const charred = vec3(0.06, 0.05, 0.05);
-    return mix(baseCol, charred, clamp(slagMask.mul(0.88).add(heatMask.mul(0.45)), 0.0, 0.94));
-  })();
+  mat.envMapIntensity = 1.55;
+  mat.emissive.set('#000000');
+  mat.emissiveIntensity = 0;
 
   return { material: mat, uMeltPoint, uMeltIntensity, uScorchMix };
 }
+
 

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
 import type { WeaponSlotId } from '../store/gameStore';
 import {
@@ -14,6 +14,15 @@ import {
   type RocketLauncherState,
 } from '../engine/rocketLauncher';
 import { createUnifiedHardwareMaterials } from '../weapons/unifiedWeaponMaterials';
+import {
+  RAILGUN_BLOOM_PART_COUNT,
+  createWeaponTransformState,
+  requestWeaponSwitch,
+  sampleRailgunBloomPartPose,
+  stepWeaponTransformState,
+} from '../weapons/WeaponTransformRig';
+
+const _bloomDummy = new THREE.Object3D();
 
 export interface WeaponRigRefs {
   activeWeaponRef: { current: WeaponSlotId };
@@ -44,8 +53,8 @@ export interface WeaponRigRefs {
 
 export interface WeaponRigProps {
   refs: WeaponRigRefs;
-  carbonMat: THREE.MeshStandardNodeMaterial;
-  chromeMat: THREE.MeshStandardNodeMaterial;
+  carbonMat: THREE.MeshStandardMaterial;
+  chromeMat: THREE.MeshStandardMaterial;
   accentHex?: string;
 }
 
@@ -100,6 +109,8 @@ export function WeaponRig({ refs, carbonMat, chromeMat }: WeaponRigProps) {
   const accelCoreRef = useRef<THREE.Mesh>(null);
   const railMuzzleGlowRef = useRef<THREE.Mesh>(null);
   const sightlineRef = useRef<THREE.Mesh>(null);
+  const bloomInstancedRef = useRef<THREE.InstancedMesh>(null);
+  const transformStateRef = useRef(createWeaponTransformState('vulcan'));
 
   // Rear deck twin clam-shell outward doors + vertical elevating 6-tube open-breech rocket pod + zero-clip rear reload arm
   const deckDoorLRef = useRef<THREE.Group>(null);
@@ -162,28 +173,28 @@ export function WeaponRig({ refs, carbonMat, chromeMat }: WeaponRigProps) {
   const hw = useMemo(() => createUnifiedHardwareMaterials(), []);
 
   const mats = useMemo(() => {
-    const railHeatSinkMat = new THREE.MeshStandardNodeMaterial();
+    const railHeatSinkMat = new THREE.MeshStandardMaterial();
     railHeatSinkMat.color.set('#ff1a24');
     railHeatSinkMat.emissive.set('#ff1a24');
     railHeatSinkMat.emissiveIntensity = 2.6;
     railHeatSinkMat.roughness = 0.25;
     railHeatSinkMat.metalness = 0.6;
 
-    const accelCoreMat = new THREE.MeshBasicNodeMaterial();
+    const accelCoreMat = new THREE.MeshBasicMaterial();
     accelCoreMat.color.set('#ffcccc');
     accelCoreMat.transparent = true;
     accelCoreMat.opacity = 0.95;
     accelCoreMat.blending = THREE.AdditiveBlending;
     accelCoreMat.depthWrite = false;
 
-    const cyanArc = new THREE.MeshBasicNodeMaterial();
+    const cyanArc = new THREE.MeshBasicMaterial();
     cyanArc.color.set('#38bdf8');
     cyanArc.transparent = true;
     cyanArc.opacity = 0.92;
     cyanArc.blending = THREE.AdditiveBlending;
     cyanArc.depthWrite = false;
 
-    const starFlashMat = new THREE.MeshBasicNodeMaterial();
+    const starFlashMat = new THREE.MeshBasicMaterial();
     starFlashMat.color.set('#ffcf6e');
     starFlashMat.transparent = true;
     starFlashMat.opacity = 0.96;
@@ -191,14 +202,14 @@ export function WeaponRig({ refs, carbonMat, chromeMat }: WeaponRigProps) {
     starFlashMat.depthWrite = false;
     starFlashMat.side = THREE.DoubleSide;
 
-    const sightMat = new THREE.MeshBasicNodeMaterial();
+    const sightMat = new THREE.MeshBasicMaterial();
     sightMat.color.set('#ffaa33');
     sightMat.transparent = true;
     sightMat.opacity = 0.2;
     sightMat.blending = THREE.AdditiveBlending;
     sightMat.depthWrite = false;
 
-    const opticGlass = new THREE.MeshBasicNodeMaterial();
+    const opticGlass = new THREE.MeshBasicMaterial();
     opticGlass.color.set('#38e8ff');
     opticGlass.transparent = true;
     opticGlass.opacity = 0.85;
@@ -238,6 +249,10 @@ export function WeaponRig({ refs, carbonMat, chromeMat }: WeaponRigProps) {
     const dt = Math.min(rawDt, 0.05);
     const m = mechRef.current;
     const active = refs.activeWeaponRef.current;
+    const trState = transformStateRef.current;
+    requestWeaponSwitch(trState, active);
+    stepWeaponTransformState(trState, dt);
+
     const isVulcan = active === 'vulcan';
     const isLaser = active === 'laser';
     const isMissile = active === 'missile';
@@ -331,18 +346,35 @@ export function WeaponRig({ refs, carbonMat, chromeMat }: WeaponRigProps) {
       }
     }
 
-    // Toggle cleanly between Vulcan Twin Rotary Turret and Cuboid Railgun
-    const showVulcan = m.laserDeploy < 0.45 && (isVulcan || isMissile || isShock);
+    // Toggle cleanly between Vulcan Twin Rotary Turret and Cuboid Railgun via 2-phase transform state
+    const bloomVal = trState.railgunBloom > 0.001 ? trState.railgunBloom : m.laserDeploy;
+    const showVulcan = bloomVal < 0.45 && (isVulcan || isMissile || isShock);
     if (vulcanGroupRef.current) {
       vulcanGroupRef.current.visible = showVulcan;
-      const scaleOut = Math.max(0.01, 1 - m.laserDeploy * 2.1);
+      const scaleOut = Math.max(0.01, 1 - bloomVal * 2.1);
       vulcanGroupRef.current.scale.set(scaleOut, scaleOut, 1);
     }
     if (railgunGroupRef.current) {
-      const showRail = m.laserDeploy > 0.12;
+      const showRail = bloomVal > 0.12;
       railgunGroupRef.current.visible = showRail;
-      const rs = Math.min(1, m.laserDeploy * 1.15);
+      const rs = Math.min(1, bloomVal * 1.15);
       railgunGroupRef.current.scale.set(rs, rs, 0.75 + 0.25 * rs);
+    }
+    const bloomMesh = bloomInstancedRef.current;
+    if (bloomMesh) {
+      const showBloom = bloomVal > 0.04 && bloomVal < 0.99;
+      bloomMesh.visible = showBloom;
+      if (showBloom) {
+        for (let bi = 0; bi < RAILGUN_BLOOM_PART_COUNT; bi++) {
+          const bp = sampleRailgunBloomPartPose(bi, bloomVal);
+          _bloomDummy.position.set(bp.x, bp.y, bp.z);
+          _bloomDummy.scale.set(bp.scaleX, bp.scaleY, bp.scaleZ);
+          _bloomDummy.rotation.set(0, 0, 0);
+          _bloomDummy.updateMatrix();
+          bloomMesh.setMatrixAt(bi, _bloomDummy.matrix);
+        }
+        bloomMesh.instanceMatrix.needsUpdate = true;
+      }
     }
 
     // ── SLOT 1 VULCAN: Barrels, Hydraulic Sleeves, Breech Bolt, 3-Plane Star Flash & Hood Light ──
@@ -725,6 +757,15 @@ export function WeaponRig({ refs, carbonMat, chromeMat }: WeaponRigProps) {
 
             {/* ── SLEEK CHAMFERED TITANIUM & OBSIDIAN CUBOID RAILGUN ── */}
             <group ref={railgunGroupRef} visible={false} name="cuboid-railgun">
+              {/* Ordered 48-part InstancedMesh Cuboid Bloom Wave (1 draw call!) */}
+              <instancedMesh
+                ref={bloomInstancedRef}
+                args={[undefined, undefined, RAILGUN_BLOOM_PART_COUNT]}
+                visible={false}
+                material={mats.titanium}
+              >
+                <boxGeometry args={[1, 1, 1]} />
+              </instancedMesh>
               {/* Twin Hydraulic Recoil Guide Rails */}
               <mesh position={[0.18, -0.08, 0.18]} rotation={[Math.PI / 2, 0, 0]} material={chromeMat}>
                 <cylinderGeometry args={[0.026, 0.026, 1.18, 8]} />
